@@ -32,6 +32,15 @@ exception). It is a development tool and is not part of a distribution.
   incorporates no cadmpeg source code. Its reference binaries were run only
   by development survey tooling outside the public tree and are not a
   dependency.
+- The cadmpeg project's [CATIA notes, sections 7.2 and 7.3](https://github.com/cadmpeg/cadmpeg/blob/e57c11d6f655a60b37527f41ca452715e78e974c/docs/formats/catia.md#L1735-L1752)
+  at commit `e57c11d6f655a60b37527f41ca452715e78e974c`
+  ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) informed the
+  OSMX frame and dictionary reader. The same project's
+  [fixed-width record descriptions](https://github.com/cadmpeg/cadmpeg/blob/e57c11d6f655a60b37527f41ca452715e78e974c/docs/formats/catia.md#L793-L797)
+  informed the UV jet, line and NURBS readers. The
+  [object notes](docs/format-notes/objects.md) and
+  [topology notes](docs/format-notes/topology.md) describe the checks and
+  interpretation used here.
 - ITU-T Recommendation T.81 (JPEG) defines the marker framing checked by the
   preview inspector. The specification text is not included.
 
@@ -41,6 +50,9 @@ exception). It is a development tool and is not part of a distribution.
   They are downloaded by `tools/corpus/corpus.py` into the ignored `data/`
   directory and are not redistributed. Their hashes and origin are recorded in
   `tests/corpus-manifest.toml`.
+- Alejandro Rivera Míguez's [propeller models](https://github.com/alejandro-rivera-miguez/CFD-analysis-of-twisted-and-untwisted-propeller-geometries/tree/1ddc6ed13efef3fda1f2c6e02738d29f24c5b098/cad)
+  supplied five CATPart and STEP pairs for comparison. The models are not
+  redistributed with this project.
 - Synthetic fixtures under `tests/fixtures/` are project-authored material
   under PolyForm Noncommercial 1.0.0. They are not CATIA-authored documents.
 - The optional corpus checks under `tools/corpus/` use Pillow as an

@@ -11,7 +11,9 @@ catiakitが復元したB-repをOpen CASCADE Technology（OCCT）のPythonバイ�
 ## 実行
 
 ```sh
+python3 -m unittest discover -s tools/occt
 python3 tools/occt/compare_step.py
+python3 tools/occt/compare_step.py --no-repair --output path/to/as-built.json
 python3 tools/occt/compare_step.py --case ctc-01 --case stc-06 --output path/to/report.json --step-dir path/to/step
 ```
 
@@ -27,7 +29,7 @@ python3 tools/occt/compare_step.py --case ctc-01 --case stc-06 --output path/to/
 - pcurveは復元したpcurveをedgeのparameter区間でkernelへ移す。周期的なparameterはkernelが基本周期へ正規化するため、edgeの区間を読み戻して差を吸収し、面ごとにUVを基本周期へ移す。
 - 極を通る球面の境界では、回転したchartの候補を試し、必要なら極を頂点とするchartに切り替えて、seamと縮退edgeを合成する。polar connectorは縮退edgeになる。
 - 面の向きはouter loopのUV符号付き面積から決める。shellは`BRep_Builder`で組み、閉じたshellはsolidにして`BRepLib::OrientClosedSolid`で向きを揃える。
-- 妥当性は`BRepCheck_Analyzer`で検査する。`ShapeFix_Shape`で修復した複製は別に評価し、未修復の結果を置き換えない。
+- 妥当性は`BRepCheck_Analyzer`で検査する。開いたシェルと検査に通らないソリッドでは、`BRepBuilderAPI_Copy(shape, True, False)`で幾何とトポロジーを複製してから`ShapeFix_Shape`に渡す。元形状の辺や頂点の許容差を維持するため、同じ内部データを共有する浅い複製は使わない。
 
 ## 比較
 
@@ -42,6 +44,10 @@ python3 tools/occt/compare_step.py --case ctc-01 --case stc-06 --output path/to/
 | `build_failed` | 構築中に例外が起きた |
 | `not_built` | topology coverageが`complete`でない |
 
-shellの整合（閉じている、構築に失敗した面がない、自由edgeがない）と、kernelのanalyzerが報告する面単位の妥当性は分けて記録する。analyzerはinner loopを持つ一部の面を`UnorientableShape`として報告するが、個別の交差・分類・向きの検査は通り、solidとshellの検査は`NoError`である。
+`compare_step.py`の報告はスキーマ2。通常の`repair_mode`は`independent_copy`で、`--no-repair`を付けると`disabled`になる。`built`、参照の選択、`status`、`--step-dir`の書き出しには元形状を使う。修復時の測定値と各参照との比較は`repaired`と`comparison_after_repair`に記録する。修復処理の例外は`build.repair_error`、複製の測定に失敗した場合は`repair_measurement_error`に残す。
+
+密な補間曲線で補助の適応積分が `Standard_OutOfRange` を返す場合は、`adaptive_volume` と `adaptive_principal_moments` を `null` とし、`adaptive_error` に例外を残す。比較に使う固定次数の積分に失敗した場合は測定を中止する。
+
+シェルの整合条件は閉鎖、構築に失敗した面が0、自由辺が0の3点。カーネルによる妥当性判定とSTEPの大域量の一致を別々に記録する。開発用16件をOCP 7.8.1.1、辺65点、面41×21点で再計測し、11件を構築した。うち6件は一致し、5件は差異があった。残りの5件は未構築。元形状で妥当性検査に通ったものは0件、修復後の複製では8件だった。判定には標本密度も影響する。
 
 STEP参照は別のCADシステムの出力であり、差があってもどちらが逸脱しているかは特定できない。面数は変換器の構成によって異なるため、診断情報に留める。評価の前提は報告の`evidence_limits`に記録する。

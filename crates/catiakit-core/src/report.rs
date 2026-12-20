@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const REPORT_SCHEMA_VERSION: u32 = 2;
+pub const REPORT_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -86,6 +86,8 @@ pub enum DiagnosticCode {
     DirectoryPaddingRetained,
     #[serde(rename = "container.descriptor_invalid")]
     DescriptorInvalid,
+    #[serde(rename = "container.directory_hierarchy_invalid")]
+    DirectoryHierarchyInvalid,
     #[serde(rename = "container.extent_range_invalid")]
     ExtentRangeInvalid,
     #[serde(rename = "container.extent_logical_mismatch")]
@@ -138,6 +140,18 @@ pub enum DiagnosticCode {
     StorageConflict,
     #[serde(rename = "metadata.link_invalid")]
     LinkInvalid,
+    #[serde(rename = "metadata.object_owner_invalid")]
+    ObjectOwnerInvalid,
+    #[serde(rename = "metadata.object_frame_invalid")]
+    ObjectFrameInvalid,
+    #[serde(rename = "metadata.object_reference_invalid")]
+    ObjectReferenceInvalid,
+    #[serde(rename = "metadata.object_value_invalid")]
+    ObjectValueInvalid,
+    #[serde(rename = "metadata.product_link_unresolved")]
+    ProductLinkUnresolved,
+    #[serde(rename = "metadata.drawing_text_unsupported")]
+    DrawingTextUnsupported,
     #[serde(rename = "preview.invalid_jpeg")]
     PreviewInvalid,
     #[serde(rename = "preview.unsupported_jpeg")]
@@ -254,6 +268,9 @@ impl DiagnosticCode {
                 "zero padding after the directory sentinel is retained as opaque bytes"
             }
             Self::DescriptorInvalid => "named stream descriptor is truncated or inconsistent",
+            Self::DirectoryHierarchyInvalid => {
+                "storage child lists do not form a single tree matching the directory"
+            }
             Self::ExtentRangeInvalid => {
                 "extent overlaps structural bytes or exceeds its container body"
             }
@@ -303,6 +320,22 @@ impl DiagnosticCode {
             }
             Self::LinkInvalid => {
                 "document link table or locator payload is outside the supported grammar"
+            }
+            Self::ObjectOwnerInvalid => "object stream has no unique matching storage owner",
+            Self::ObjectFrameInvalid => {
+                "object stream lengths, counts or frame boundaries disagree"
+            }
+            Self::ObjectReferenceInvalid => {
+                "object identifiers, dictionary references or ownership links disagree"
+            }
+            Self::ObjectValueInvalid => {
+                "an object attribute has an invalid type, value or terminator"
+            }
+            Self::ProductLinkUnresolved => {
+                "product instance has no verified entry in the document link table"
+            }
+            Self::DrawingTextUnsupported => {
+                "drawing text formatting is unsupported; the original string is retained"
             }
             Self::PreviewInvalid => "preview JPEG framing or dimensions are invalid",
             Self::PreviewUnsupported => "preview JPEG coding process is unsupported",

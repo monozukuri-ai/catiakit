@@ -813,3 +813,121 @@ fn closed_partial_occurrences_retain_their_parameter_direction() {
     )
     .unwrap();
 }
+
+#[test]
+fn index_count_fields_choose_their_width_independently() {
+    let compressed = include_bytes!("../../../tests/fixtures/topology/box-compressed.cfv2");
+    for (fixture, mode) in [(BOX, 1), (compressed.as_slice(), 0)] {
+        let t = doc(fixture).topology.unwrap();
+        let source = &t.scopes[0].index_table_source;
+        let original: Vec<u8> = source
+            .file_ranges
+            .iter()
+            .flat_map(|r| {
+                fixture[r.offset as usize..r.end().unwrap() as usize]
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(original[18], mode);
+        for mask in 0..if mode == 1 { 4 } else { 8 } {
+            let mut table = original.clone();
+            // The fixture has eight coordinates, two packed control bytes.
+            // Remove extended count prefixes from right to left.
+            for (bit, at) in [(4, 21), (2, 10), (1, 5)] {
+                if mask & bit != 0 {
+                    assert_eq!(table[at], 0xff);
+                    table.splice(at..at + 5, [table[at + 1]]);
+                }
+            }
+            let len = table.len();
+            table.resize(original.len(), 0);
+            let changed = patch(
+                fixture,
+                source.stream_id,
+                source.logical_offset as usize,
+                &table,
+            );
+            let updated = doc(&changed).topology.unwrap();
+            assert_eq!(updated.scopes[0].index_table_source.length, len as u64);
+            assert_eq!(updated.scopes[0].index_entry_count, 8);
+            assert_eq!(updated.scopes[0].uninterpreted_auxiliary_word, 15);
+            assert_eq!(
+                (
+                    updated.vertices.len(),
+                    updated.edges.len(),
+                    updated.faces.len()
+                ),
+                (8, 12, 6)
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_compact_counts_do_not_consume_the_next_record() {
+    let fixture = include_bytes!("../../../tests/fixtures/topology/box-compressed.cfv2");
+    let t = doc(fixture).topology.unwrap();
+    let source = &t.scopes[0].index_table_source;
+    let original: Vec<u8> = source
+        .file_ranges
+        .iter()
+        .flat_map(|r| {
+            fixture[r.offset as usize..r.end().unwrap() as usize]
+                .iter()
+                .copied()
+        })
+        .collect();
+    let mut valid = original[..5].to_vec();
+    valid.extend([8, 0]);
+    valid.extend(&original[15..21]);
+    valid.push(original[22]);
+    valid.extend(&original[26..]);
+    let table = |record: &[u8]| {
+        let mut span = vec![0; original.len()];
+        let start = span.len() - record.len();
+        span[start..].copy_from_slice(record);
+        patch(
+            fixture,
+            source.stream_id,
+            source.logical_offset as usize,
+            &span,
+        )
+    };
+    assert_eq!(
+        doc(&table(&valid)).topology.unwrap().scopes[0].uninterpreted_auxiliary_word,
+        0
+    );
+    let unsupported = |record: &[u8]| {
+        let outcome = decode_brep(&table(record), &ParseOptions::default());
+        assert_ne!(outcome.report.features.topology, FeatureStatus::Complete);
+        assert!(
+            !outcome
+                .value
+                .unwrap()
+                .topology
+                .unwrap()
+                .bodies
+                .iter()
+                .any(|b| b.export_eligible)
+        );
+    };
+    for (at, value) in [
+        (5, 0),
+        (5, 254),
+        (7, 1),
+        (10, 2),
+        (13, valid[13] - 1),
+        (13, valid[13] + 1),
+    ] {
+        let mut broken = valid.clone();
+        broken[at] = value;
+        unsupported(&broken);
+    }
+    unsupported(&valid[..valid.len() - 1]);
+    for end in [5, 6, 13] {
+        let mut short = valid[..end].to_vec();
+        short.extend([0xff, 1, 2, 3]);
+        unsupported(&short);
+    }
+}

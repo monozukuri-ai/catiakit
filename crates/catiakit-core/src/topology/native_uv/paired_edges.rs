@@ -46,6 +46,38 @@ impl<'a> NativePairedUvEdge<'a> {
         &self,
         vertex_tag: u32,
     ) -> std::result::Result<NativeEndpointImages, EvaluationError> {
+        if self.target.fixed_trim.is_some() || self.source.fixed_trim.is_some() {
+            let (Some(a), Some(z)) = (&self.target.fixed_trim, &self.source.fixed_trim) else {
+                return Err(EvaluationError::UnresolvedGeometry);
+            };
+            if !a.same_endpoints(z)
+                || a.vertex_tags[0] == a.vertex_tags[1]
+                || self.target.edge_trim.is_some()
+                || self.source.edge_trim.is_some()
+            {
+                return Err(EvaluationError::UnresolvedGeometry);
+            }
+            let i = a
+                .vertex_tags
+                .iter()
+                .position(|&v| v == vertex_tag)
+                .ok_or(EvaluationError::UnresolvedGeometry)?;
+            // A coordinate obtained from the map isn't a saved point.
+            let [Some(first), Some(second)] = a.stored_parameters[i] else {
+                return Err(EvaluationError::UnresolvedGeometry);
+            };
+            if first.to_bits() != a.parameters[i].to_bits()
+                || second.to_bits() != z.parameters[i].to_bits()
+            {
+                return Err(EvaluationError::InvalidGeometry);
+            }
+            return self.images(
+                vertex_tag,
+                a.point_tags[i],
+                a.map_parameters[i],
+                [first, second],
+            );
+        }
         let a = self
             .target
             .edge_trim
@@ -76,8 +108,7 @@ impl<'a> NativePairedUvEdge<'a> {
         } else {
             return Err(EvaluationError::UnresolvedGeometry);
         };
-        if !uv_point_parameters.iter().all(|t| t.is_finite())
-            || uv_point_parameters[0].to_bits() != a.parameters[i].to_bits()
+        if uv_point_parameters[0].to_bits() != a.parameters[i].to_bits()
             || uv_point_parameters[1].to_bits() != z.parameters[i].to_bits()
         {
             return Err(EvaluationError::InvalidGeometry);
@@ -89,9 +120,27 @@ impl<'a> NativePairedUvEdge<'a> {
         if coordinate.target_uv_tag != self.target.uv_tag {
             return Err(EvaluationError::UnresolvedGeometry);
         }
+        self.images(
+            vertex_tag,
+            p.allocation_tag,
+            coordinate.parameter,
+            uv_point_parameters,
+        )
+    }
+
+    fn images(
+        &self,
+        vertex_tag: u32,
+        allocation_tag: u32,
+        map_target_parameter: f64,
+        uv_point_parameters: [f64; 2],
+    ) -> std::result::Result<NativeEndpointImages, EvaluationError> {
+        if !uv_point_parameters.iter().all(|t| t.is_finite()) {
+            return Err(EvaluationError::InvalidGeometry);
+        }
         let points = [
             self.target
-                .lift_map_target(coordinate.parameter, self.native)?,
+                .lift_map_target(map_target_parameter, self.native)?,
             self.source.lift(uv_point_parameters[1], self.native)?,
         ];
         let distance = points[0]
@@ -106,9 +155,9 @@ impl<'a> NativePairedUvEdge<'a> {
         Ok(NativeEndpointImages {
             edge_tag: self.target.edge_tag,
             vertex_tag,
-            allocation_tag: p.allocation_tag,
-            uv_tags,
-            map_target_parameter: coordinate.parameter,
+            allocation_tag,
+            uv_tags: [self.target.uv_tag, self.source.uv_tag],
+            map_target_parameter,
             uv_point_parameters,
             points,
             distance,

@@ -7,7 +7,7 @@ from check_topology import COMPARED_FIELDS, differences, observe
 def outcome(topology="complete", faces=2, kind="closed_shell", codes=("container.empty_declaration_unverified",)):
     return {
         "report": {
-            "schema_version": 2,
+            "schema_version": 5,
             "status": "partial",
             "features": {"container": "partial", "metadata": "partial", "geometry": "partial", "topology": topology},
             "diagnostics": [{"code": code, "severity": "warning", "message": "m", "location": None, "details": {}} for code in codes],

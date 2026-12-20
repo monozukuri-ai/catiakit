@@ -11,6 +11,10 @@ current scope.
   streams and extents, the declared document type, saved-by versions, typed
   property sets, application containers, the document link table and JPEG
   previews.
+- Part numbers and optional product fields, named CATProduct instances with
+  document-link ordinals, nested references and stored position candidates.
+- CATDrawing text with sheet, view and table ownership, raw rich text and
+  display strings for the supported formatting subset.
 - Decoding of the standard CATPart geometry grammar for analytic carriers
   (points, lines, circles, planes, cylinders, cones, spheres, tori) and of
   qualified native NURBS, ruled and rolling-ball records.
@@ -18,13 +22,17 @@ current scope.
   and pcurves. Of the sixteen development models in the public NIST corpus,
   eleven produce a complete shell; five freeform models retain their boundary
   evidence and partial UV without a body.
+- Fixed-width freeform records with source-bound NURBS sides, paired UV
+  curves in a shared parameter interval and two-patch revolutions. The
+  [edge sampler](development.md#sampling-a-shared-edge) evaluates the saved
+  curves independently.
 - Stable JSON reports with per-feature coverage, diagnostic codes and source
   positions, a fuzz harness, and corpus checks that run in CI, including a
   decoded-topology regression for the sixteen development models.
 - An Open CASCADE adapter, separate from the parser, that rebuilds the
   complete development models, checks them with the kernel and compares them
-  with the published STEP exports; nine of the eleven agree with a reference
-  and the two others differ from every reference in the stored data.
+  with the published STEP exports. Six of the eleven as-built models meet
+  the comparison tolerances. Repair results are measured separately.
 
 ## Next
 
@@ -36,16 +44,17 @@ current scope.
   loops are reported.
 - Qualify the reserved evaluation models of the corpus after the development
   models are complete.
-- Product properties such as part number and nomenclature, once the
-  product-container record grammar is decoded rather than inferred.
+- Check stored positions against native examples with asymmetric rotations,
+  repeated components and nested assemblies. Qualify older product layouts
+  and additional drawing text controls on independently labelled examples.
 
 ## Later
 
 - Multiple bodies, attributes (colors, layers, names) and further storage
   layouts.
-- CATProduct structure and placements beyond the stored link paths, CATDrawing
-  content, PMI and design history, each with its own corpus and completion
-  criteria.
+- Cross-document assembly resolution, verified placement composition,
+  drawing graphics, PMI and design history, each with its own corpus and
+  completion criteria.
 - Python bindings and package publication after the Rust API stabilizes.
 
 CATIA V4, native writing and 3DEXPERIENCE formats are out of scope.

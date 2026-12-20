@@ -36,7 +36,7 @@ impl UvJet {
             && self.parameter_range[1] <= self.knots[n - 1]
             && (0..n - 1).all(|i| self.controls(i).iter().flatten().all(|x| x.is_finite()))
     }
-    fn controls(&self, i: usize) -> [[f64; 2]; 6] {
+    pub(crate) fn controls(&self, i: usize) -> [[f64; 2]; 6] {
         let h = self.knots[i + 1] - self.knots[i];
         std::array::from_fn(|k| {
             std::array::from_fn(|d| match k {

@@ -37,8 +37,28 @@ unsupported scope. Document links come from the `CATDocumentProperty` table:
 the document's own save path, feature catalogs, and related documents such as
 assembly components. Locator paths remain stored strings, including Windows
 paths; no path resolution, filesystem access, or network access follows them.
-Part number, nomenclature and other product properties are not assigned; see
-the [format notes](format-notes/metadata.md).
+See the [metadata notes](format-notes/metadata.md) for these streams.
+
+## Product attributes and drawing text
+
+For OSMX layouts `a4`, `a5` and `a7` the reader checks the document owner,
+frame boundaries, local entity ids, attribute tags and dictionary references.
+These checks apply per stream. A matching saved release by itself does not
+qualify a document. Earlier SPEC layouts and OSMX layouts `9d`, `9f` and `a0`
+remain unsupported for this step.
+
+| Document | Optional inspection result | Limits |
+| --- | --- | --- |
+| CATPart, CATProduct | `product.part_number` and stored `revision`, `nomenclature`, `description_ref`, `definition` and `source_value` | The definition and part number must select the same dictionary entry. Missing values stay absent. |
+| CATProduct | Named `instances` in stored component order, link ordinals, nested reference ids and position candidates | A matching link key and identifier locate a stored link. No external document is opened. Units, axes and composition of positions are unverified. |
+| CATDrawing | Sheets, views, tables, text records, explicit names and raw rich text | Stored field results and a subset of text runs can be read. Controls outside this subset produce a null `text`. Coordinates, table layout and rendering are unavailable. |
+
+An object stream with invalid framing or inconsistent ownership cannot supply
+attributes. Other metadata remains available. An unresolved external link or
+unsupported display string marks the object scope `incomplete` and preserves
+the local records. See the [object format notes](format-notes/objects.md).
+
+## Preview and scope states
 
 Previews come from outer `CATPreview` streams. Supported images use 8-bit
 baseline or progressive Huffman JPEG marker framing. The parser checks lengths,
@@ -49,23 +69,26 @@ Several preview streams require selection by ID.
 
 `not_found` applies to admitted scopes. `invalid`, `unsupported`, `conflicting`,
 and `incomplete` distinguish malformed values, unsupported framing, contradictory
-versions, and work stopped by a resource limit. Inspect `scopes` and diagnostics
+versions, and partially interpreted results or work stopped by a resource
+limit. Inspect `scopes` and diagnostics
 before treating any empty result as a statement about an entire native document.
 
-CATProduct and CATDrawing documents are inspected for container, metadata and
-links only; assembly structure, placements, drawing content, complete native
-geometry inventory, manufacturing readiness, design history, native application
-loading, and native writing are outside current support. Usage examples are in
-the [README](../README.md).
+Full assembly resolution, world-space placements, drawing graphics, complete
+native geometry inventory, manufacturing readiness, design history, native
+application loading and native writing are outside current support. Usage
+examples are in the [README](../README.md).
 
 ## Analytic geometry subset
 
-`decode` requests the analytic subset separately from inspection. Admission requires
-one selected nested stream pair, a unique largest FBB face population, a complete
-counted edge/vertex walk, a complete trim-packet chain, and a unique matching
-surface/support roster. A signature or save-version label alone selects no route.
-The standard full width-2 and compact single-table widths 1–3 are supported.
-Other layouts and unmatched populations remain unresolved with recoverable bytes.
+`decode` requests the analytic subset separately from inspection. Counted
+directories identify the two geometry streams by their common parent, the
+root's `SceneGraph` storage. Admission requires a single face population with
+complete edge and vertex tables, a complete trim chain and a unique matching
+surface and support roster. When several groups pass the table checks, each
+candidate retains its source range and the group remains unresolved.
+One-byte handles support a single kind-1 table or a kind-1 and kind-2 pair.
+Two-byte tables and the compact three-byte single table remain supported.
+Index counts and the auxiliary value each use a byte or an extended integer.
 
 | Definition | Current admission |
 | --- | --- |
@@ -120,6 +143,24 @@ intersection branches are supported, including a primary-cylinder switch when on
 polar runs, and horn/spindle torus charts remain unsupported. Coincident native
 vertex identities are never merged.
 
+The fixed-width profile also supports a face bound through a single NURBS
+wrapper, an edge shared by matching control rows, and a saved pair of UV jets
+with an identity parameter map. Each assembled loop must agree with the
+indexed cycle, allowing rotation and reversal of the entire cycle. A bounded
+revolution profile can supply two rational half-turn patches, two shared
+meridians and a polar connector. See the
+[fixed-width admission rules](format-notes/topology.md#fixed-width).
+
+The five [public propeller pairs](https://github.com/alejandro-rivera-miguez/CFD-analysis-of-twisted-and-untwisted-propeller-geometries/tree/1ddc6ed13efef3fda1f2c6e02738d29f24c5b098/cad)
+each yield one closed shell. The comparison matched 219 vertices, 326 edges
+and 137 faces by position and connectivity. Sampling 1,025 stations in each
+direction between the bounded STEP 3D curves and their native counterparts
+gave maximum distances below 0.000971 mm for the 3D edges and 0.0009721 mm
+for the 652 lifted face uses. These observations cover related designs and
+leave the distances between stations unchecked. The STEP files omit explicit
+pcurves. The side curves constructed by the importer can differ by more than
+0.001 mm from the STEP 3D curves.
+
 `features.topology: complete` describes the admitted populations' graph and
 sampled boundary consistency. Overall and geometry coverage remain `partial`.
 `closed_shell` is not a validated solid; `solid_validated` remains false because
@@ -130,27 +171,43 @@ export of an otherwise valid open shell. See
 
 ## External validation
 
-The eleven complete development models were rebuilt in Open CASCADE with the
-adapter under `tools/occt/` (see [development](development.md#external-validation)).
-Every one of them forms a closed shell without free edges in which each edge is
-used twice in opposite directions. Nine agree with a published STEP export of
-the same case in volume, surface area, sorted bounding-box extents and principal
-moments within a relative tolerance of 1e-4; eight of those also agree in
-placement, while the STC06 references are stored at a different origin. The two
-remaining models differ from every published reference in a way that is located
-in the stored data rather than in the decoding: the FTC11 file of the V5-6R2021
-folder carries thirty-eight faces of small features that no reference has, and
-the CTC05 file has no geometry at all where every reference carries a 2 mm
-pocket. Rolling-ball surfaces and procedural intersection curves are
-interpolated from samples in the adapter; the kernel's analyzer still flags some
-faces with inner loops as unorientable although its solid and shell checks pass,
-and the kernel's repaired copy is reported separately. These results qualify the
-decoded data of those files; they do not make `solid_validated` true, and the
-four reserved evaluation models were not decoded.
+The [OCCT adapter](development.md#external-validation) rebuilt eleven of the
+sixteen development files with OCP 7.8.1.1, 65 samples per edge and a
+41 × 21 surface grid. All eleven produced closed shells with no free edges.
+The other five had partial topology and were skipped. The four reserved
+evaluation models were excluded from geometry decoding.
+
+Six as-built shapes agree with a published STEP reference, including placement.
+Five differ beyond tolerance (STC06, both FTC06 files, the release 31 FTC11
+file and CTC05). Differences alone do not identify their cause. Volume, area
+and principal moments use a relative tolerance of 1e-4. Centroid and bounding
+box checks use 0.01 mm. The result is identical with optional repair disabled.
+
+At this sampling density, the kernel analyzer flags all eleven as-built
+shapes. Eight of the eleven independent repaired copies pass the analyzer.
+The adapter approximates procedural curves and rolling-ball surfaces.
+The global measurements, shell closure and analyzer verdict are separate
+observations. The parser keeps `solid_validated` false.
+
+The five propellers were checked separately with OCP 7.8.1.1. Before
+repair, the standard analyzer passed four at 1,025 samples per edge and
+all five at 2,049. At 4,097 samples the standard analyzer passed all five
+and its exact mode passed four. On Helice1 two interpolated pcurves exceeded
+their edge tolerances between samples. The original STEP imports passed
+five standard checks and zero exact checks. The adapter's fixed-order
+integrals and placement-independent measurements agreed with the STEP
+references within the thresholds above for two of the five reconstructions
+at 4,097 samples.
 
 `topology.native_uv` additionally decodes supported consolidated class-20 UV
 jets, selected binary64 analytic carriers, and standalone class-34 clamped
 NURBS carriers, selected scaled-reference class-39 ruled jets, and supported compressed cylinder frames. Stored bytes and source scopes remain attached. These records
 can belong to historical geometry. Unique rectangular boundary incidence can qualify a NURBS carrier. A triangular trim or supported ruled patch can use a unique carrier qualified by native vertices, every boundary point and interior witnesses, with bounded inversion in the source domain. Ruled jets convert exactly to a tensor NURBS surface without fitting. A monotone polynomial NURBS boundary can qualify an individual edge against its endpoints, all occurrence paths and at least one resolved incident carrier; other resolved incident carriers must also agree. This does not qualify the entire source rectangle. Other native vertices on the same ellipse can select a sparse arc interval. Constant-station rolling-ball sections can supply circular edges after full path and incident-carrier checks. Coincident contact limits at a source-boundary rolling-ball tip can qualify a derived UV connector without adding a physical edge. Native cone charts retain reference-radius offsets separately from angular scaling, including zero-reference-radius charts. Cylinder charts support source-closed full and zero-elided frames, with explicit shifts or full-period closure. General persistent support and jet-to-coedge relations remain unresolved. Partial UV is retained when every edge curve is known but a face carrier remains unknown.
 
-Native parameter relations additionally admit closed class-24/25 scalar maps and long class-25 sampled maps. Source-local allocation encodings, signed accuracy, fit words and exact sampled pairs remain distinct. Supported class-18 parameter lines are retained only in a closed NURBS-adjacent frame sequence. Adjacency does not assign a persistent support identity or a current coedge. Sampled relations imply no interpolation or extrapolation, and stored fit words do not widen the spatial gate.
+Native parameter relations additionally admit selected class-23 affine maps,
+closed class-24/25 scalar maps and long class-25 sampled maps. Source-local
+allocation encodings, signed accuracy, fit words and exact sampled pairs
+remain distinct. Standalone class-18 parameter lines require a closed
+NURBS-adjacent frame sequence. A current use requires a separate allocation
+binding. Sampled relations imply no interpolation or extrapolation, and
+stored fit words do not widen the spatial gate.

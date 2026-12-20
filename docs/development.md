@@ -26,7 +26,9 @@ Container coverage is `partial` when unknown directory ranges or warning diagnos
 
 Empty input, truncated recognizable input, and structural errors report `invalid` container coverage. Unknown formats report `unsupported`. Resource limits report `not_requested` before a directory is committed and `partial` if earlier directories were retained. A rejected inspection can retain valid outer evidence after a nested failure; extraction refuses rejected inspections.
 
-The JSON schema version is `2`. Diagnostics use explicit wire names such as `input.truncated_header`, `format.unsupported`, and `limits.input_bytes`. A file byte offset and a logical-stream offset are distinct location variants. Arrays and struct field order are deterministic; reports contain no timestamps, source paths, or localized OS error messages. I/O diagnostics retain the error kind. Schema changes are listed in the [changelog](../CHANGELOG.md).
+After storage declarations are checked, the reader follows the document-owned [product or drawing stream](format-notes/objects.md). An object scope can be `incomplete` with its local values intact when a link or a display string remains unresolved. The default metadata budget includes 8,192 records across ordinary metadata, dictionary entries and object pairs. The byte budget also caps repeated copies of referenced text.
+
+The JSON schema version is `5`. Diagnostics use explicit wire names such as `input.truncated_header`, `format.unsupported`, and `limits.input_bytes`. A file byte offset and a logical-stream offset are distinct location variants. Arrays and struct field order are deterministic. Reports omit timestamps, input paths and localized OS error messages. Paths embedded in a document can occur in metadata. I/O diagnostics retain the error kind. Schema changes are listed in the [changelog](../CHANGELOG.md).
 
 ## Binary input
 
@@ -46,14 +48,15 @@ Ordinary workspace tests use static fixtures and need no native corpus or refere
 | --- | --- | --- |
 | `tests/fixtures/synthetic/` | Container framing: duplicate names, reversed extents, a nested directory, inline names, a zero-padded directory | `tools/corpus/create_synthetic.py` |
 | `tests/fixtures/metadata/` | Typed property sets, storage declarations, the link table, JPEG previews, conflicts and unsupported variants | `tools/corpus/create_metadata_fixtures.py` (needs Pillow) |
+| `crates/catiakit-core/tests/catalog/objects.rs` | Object framing, product attributes and links, position candidates, drawing text, malformed records and resource limits | Constructed in memory by the tests |
 | `tests/fixtures/geometry/` | Standard geometry populations: dimensions, placement, reversed extents, compact tables, unresolved relations, ambiguity | `tools/corpus/create_geometry_fixtures.py` |
 | `tests/fixtures/topology/` | Box, cylinder/seam, through-hole, open shell, compressed tables, wide arities, polar cases, native UV records, bindings, parameter maps | `tools/corpus/create_topology_fixtures.py` and the other `create_*_fixtures.py` generators |
 
-Each directory has a README describing its cases. Tests also mutate typed lengths, tags, values and budgets, and check that reports are deterministic under single-byte corruption.
+Each directory has a README describing its cases. The integration tests in `crates/catiakit-core/tests/catalog/` also construct counted UTF-16 directories in memory and exercise fragmented owners, duplicate names, compact table variants and competing geometry groups. Tests also mutate typed lengths, tags, values and budgets, and check that reports are deterministic under single-byte corruption.
 
 ## Corpus checks
 
-The public NIST MBE PMI models are the native regression corpus. `tools/corpus/corpus.py fetch` downloads the hash-pinned archives into the ignored `data/` directory, `verify` rechecks every extracted file, and `tests/corpus-manifest.toml` records provenance, splits and expectations. The frozen byte inventory used by the checks is `tests/corpus/inventory.json`. See the [corpus tooling notes](../tools/corpus/README.md).
+The public NIST MBE PMI models are the native regression corpus. `tools/corpus/corpus.py fetch` downloads the hash-pinned archives into the ignored `data/` directory and re-extracts the recorded preview images from the native files, `verify` rechecks every extracted file and preview, and `tests/corpus-manifest.toml` records provenance, splits and expectations. The frozen byte inventory used by the checks is `tests/corpus/inventory.json`. See the [corpus tooling notes](../tools/corpus/README.md).
 
 ```sh
 python3 tools/corpus/corpus.py fetch
@@ -65,7 +68,7 @@ python3 tools/corpus/check_document_properties.py
 python3 tools/corpus/check_topology.py
 ```
 
-`check_m2.py` compares descriptor positions, names, lengths, extents and reconstructed stream hashes with the frozen inventory. `check_m3.py` compares saved-version values and positions, verifies extracted preview hashes and dimensions with Pillow as an independent JPEG decoder, and runs controlled byte mutations for absence, conflict and unsupported-owner cases. `check_document_properties.py` asserts the document kind, storage declarations, typed property sets and the link table for every manifest CATPart; `--extra` summarizes unpinned local files without asserting them. `check_topology.py` decodes every development CATPart with the default budgets and compares feature coverage, population counts, body kinds and diagnostic codes with `tests/corpus/topology-expectations.json`; `--write` regenerates the expectations after an intended change, and the reserved evaluation split is never decoded. Reports are written to an ignored local directory by default; pass `--output` to choose a path. CI writes them to the runner's temporary directory and uploads them as an artifact.
+`check_m2.py` compares descriptor positions, lengths, extents and reconstructed stream hashes with the frozen inventory. For each name it reads the native UTF-16 length independently, checks the corrected display name and directory identity, and verifies the spelling produced by the original inventory scanner. The frozen inventory is unchanged. `check_m3.py` compares saved-version values and positions, verifies extracted preview hashes and dimensions with Pillow as an independent JPEG decoder, and runs controlled byte mutations for absence, conflict and unsupported-owner cases. `check_document_properties.py` verifies the document kind, storage declarations, typed property sets, links and product attributes for every manifest CATPart. It checks both part number selectors and reconstructs the original string bytes from the recorded extents. `--extra` summarizes unpinned files separately. `check_topology.py` decodes every development CATPart with the default budgets and compares feature coverage, population counts, body kinds and diagnostic codes with `tests/corpus/topology-expectations.json`; `--write` regenerates the expectations after an intended change, and the reserved evaluation split is never decoded. Reports are written to an ignored local directory by default; pass `--output` to choose a path. CI writes them to the runner's temporary directory and uploads them as an artifact.
 
 The research tooling behind the topology work is maintained outside the public tree. The comparison with the published STEP files is described under [external validation](#external-validation); the published scope of those features is stated in [compatibility](compatibility.md) and the [format notes](format-notes/topology.md).
 
@@ -75,14 +78,46 @@ The research tooling behind the topology work is maintained outside the public t
 
 `decode_brep*` adds an explicit topology request to the geometry route. It uses unique indexed endpoint bindings, complete trim paths, and native incidence to form derived shell groups. Work/record limits include handles, triangles, UV intersection checks, ownership, and public-model validation. Each population commits its geometry refinements and topology together. Unsupported populations remain explicit and cannot be exported. The `validate_brep_json` example revalidates CLI JSON from stdin with the public validators. The `sample_geometry` example evaluates the edge curves, pcurves and rolling-ball surfaces of such a document for external adapters.
 
+### Sampling a shared edge
+
+Build both the CLI and the examples, then pass the complete JSON outcome to
+the sampler. The optional argument selects 2 to 4,097 stations per interval.
+
+```sh
+cargo build --release --workspace --bins --examples --locked
+target/release/catiakit decode path/to/model.CATPart --topology --json -o model.json
+target/release/examples/sample_native_edges 65 < model.json > edges.json
+```
+
+The sampler validates each binding and emits one row per indexed edge in
+populations with source UV bindings. `points` follows the 3D curve. Each
+entry of `sides` evaluates a saved program in its own chart, with its
+parameter, UV position and lifted 3D position. Missing evaluations are
+`null`. A file without a bound population yields an empty edge list.
+
+The samples follow indexed vertex order. Equal fractions can select
+different points on the same locus. Use the saved correspondence where it
+defines a value, or measure distances to the bounded curve and check the
+order of projected parameters. `traversal` reports a qualified map
+direction. `endpoint_images` requires both UV point coordinates to have
+been stored. Sampled distances give no bound between stations.
+
+Run `cargo test -p catiakit-core --test fixed_bindings --locked` to check
+these distinctions on synthetic models. The fixtures cover a shared
+control row, a paired jet on a cylinder, a single UV program, a closed
+shell with two revolved caps and four damaged inputs. Regenerate them with
+`python3 tools/corpus/create_fixed_fixtures.py`.
+
 ## External validation
 
-`tools/occt/compare_step.py` rebuilds every complete development model in Open CASCADE through the `cadquery-ocp` Python bindings, checks the result with `BRepCheck`, and compares volume, surface area, centroid, bounding box and principal moments with every STEP candidate of the same case from the NIST archives. Analytic and NURBS carriers become exact kernel primitives with the decoded parameterization; rolling-ball surfaces and procedural curves are interpolated from the `sample_geometry` output and recorded as approximations. The adapter is a development tool: it does not change the decoded data, nothing is written back to the parser, and `solid_validated` stays false in reports. See the [adapter notes](../tools/occt/README.md) for the construction rules, the comparison tolerances and the status vocabulary, and [compatibility](compatibility.md) for the published result.
+`tools/occt/compare_step.py` rebuilds every complete development model in Open CASCADE through the `cadquery-ocp` Python bindings, checks the result with `BRepCheck`, and compares volume, surface area, centroid, bounding box and principal moments with every STEP candidate of the same case from the NIST archives. Analytic and NURBS carriers become exact kernel primitives with the decoded parameterization; rolling-ball surfaces and procedural curves are interpolated from the `sample_geometry` output and recorded as approximations. Comparisons and optional STEP exports use the original shape. ShapeFix receives a deep copy of the topology and geometry. The adapter keeps repair measurements and errors separate and leaves `solid_validated` false in parser reports. See the [adapter notes](../tools/occt/README.md) for the construction rules, the comparison tolerances and the status vocabulary, and [compatibility](compatibility.md) for the published result.
 
 ```sh
 python3 -m pip install cadquery-ocp
 cargo build --release --workspace --bins --examples --locked
+python3 -m unittest discover -s tools/occt
 python3 tools/occt/compare_step.py
+python3 tools/occt/compare_step.py --no-repair --output path/to/as-built.json
 ```
 
 ## Fuzzing

@@ -1,17 +1,23 @@
 //! Metadata in admitted outer named streams. No whole-file signature search.
 //!
-//! Four outer stream families are decoded: `CATPropertySets` (typed property
+//! Outer metadata families include `CATPropertySets` (typed property
 //! sets, including the saved-by version), `CATStorageProperty` (storage
 //! declarations: the saved document name, the document type and the
 //! application containers), `CATDocumentProperty` (the document link table)
-//! and `CATPreview` (framed JPEG previews). Every admitted record keeps its
-//! source span; bytes outside the admitted grammar stay opaque.
+//! and `CATPreview` (framed JPEG previews). After the declarations agree, a
+//! separate pass follows document-owned product or drafting object streams.
+//! Every admitted value keeps its source, including dictionary indirections.
+mod objects;
+mod osmx;
 use crate::{
     Diagnostic, DiagnosticCode as Code, ParseLimits, Severity, SourceLocation,
     binary::ByteReader,
-    container::{ContainerInfo, DirectoryKind, FileRange, StreamInfo, reconstruct_stream},
+    container::{
+        ContainerInfo, DirectoryKind, EntryKind, FileRange, StreamInfo, reconstruct_stream,
+    },
     jpeg::inspect_jpeg_prefix,
 };
+pub use objects::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,6 +244,12 @@ pub struct MetadataInfo {
     pub property_sets: Vec<PropertySet>,
     #[serde(default)]
     pub links: LinkInfo,
+    /// Native product attributes for CATPart or CATProduct.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product: Option<Box<ProductInfo>>,
+    /// Text and its verified owners in a CATDrawing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing: Option<Box<DrawingInfo>>,
     pub previews: PreviewCollection,
     pub scopes: Vec<MetadataScope>,
 }
@@ -989,7 +1001,12 @@ pub(crate) fn parse(
         steps: 0,
     };
     for stream in &container.streams {
-        if container.directories[stream.directory_id as usize].kind != DirectoryKind::Outer {
+        if container.directories[stream.directory_id as usize].kind != DirectoryKind::Outer
+            || stream
+                .entry
+                .as_ref()
+                .is_some_and(|e| e.kind != EntryKind::Stream)
+        {
             continue;
         }
         let name = stream.name.as_deref().unwrap_or("");
@@ -1065,7 +1082,7 @@ pub(crate) fn parse(
         info.scopes.push(scope);
     }
     finish(info, diagnostics);
-    Ok(())
+    osmx::inspect(data, container, info, &mut budget, diagnostics)
 }
 
 /// Governing values are assigned only when every admitted observation agrees.

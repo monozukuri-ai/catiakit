@@ -405,7 +405,7 @@ fn inside(r: [f64; 2], x: f64) -> bool {
     x >= r[0] - rounding && x <= r[1] + rounding
 }
 pub(super) fn parse(bytes: &[u8], class: u8) -> Option<NativeParameterMapFields> {
-    if ![0x24, 0x25].contains(&class) {
+    if ![0x23, 0x24, 0x25].contains(&class) {
         return None;
     }
     let mut c = Cursor::new(bytes);
@@ -419,6 +419,11 @@ pub(super) fn parse(bytes: &[u8], class: u8) -> Option<NativeParameterMapFields>
         return None;
     }
     let selector = u16::from_le_bytes(c.take(2)?.try_into().ok()?);
+    if class == 0x23 && (selector_lead != 10 || selector != 3)
+        || class == 0x25 && selector == 3 && selector_lead != 10
+    {
+        return None;
+    }
     let target_range = range(&mut c)?;
     let signed_accuracy = c.number()?;
     let (mode, sites) = match (class, selector) {
@@ -432,7 +437,8 @@ pub(super) fn parse(bytes: &[u8], class: u8) -> Option<NativeParameterMapFields>
         (_, 0x0d87) => (2, 0),
         (_, 0x0d86 | 0x0d85) => (2, 1),
         (_, 0x0d84) => (2, 2),
-        (0x24, 0x0003) => (2, 2),
+        (0x23..=0x25, 0x0003) => (2, 2),
+        (0x25, 0x0005) => (3, 2),
         (0x25, 0x0585) => (0, 1),
         (0x25, 0x1587) => (3, 0),
         (0x25, 0x1586 | 0x1585) => (3, 1),

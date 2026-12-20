@@ -1,7 +1,7 @@
 #![no_main]
 use catiakit_core::{FeatureStatus, ParseLimits, ParseOptions, decode_brep, validate_topology};
 use libfuzzer_sys::fuzz_target;
-const CASES: [&[u8]; 102] = [
+const CASES: [&[u8]; 109] = [
     include_bytes!("../../tests/fixtures/topology/box.cfv2"),
     include_bytes!("../../tests/fixtures/topology/cylinder.cfv2"),
     include_bytes!("../../tests/fixtures/topology/through-hole.cfv2"),
@@ -104,6 +104,13 @@ const CASES: [&[u8]; 102] = [
     include_bytes!("../../tests/fixtures/topology/native-uv-child-ambiguous.cfv2"),
     include_bytes!("../../tests/fixtures/topology/native-uv-circle-forward-refs.cfv2"),
     include_bytes!("../../tests/fixtures/topology/native-uv-circle-ambiguous-forward.cfv2"),
+    include_bytes!("../../tests/fixtures/topology/fixed-pair.cfv2"),
+    include_bytes!("../../tests/fixtures/topology/fixed-side.cfv2"),
+    include_bytes!("../../tests/fixtures/topology/fixed-row-gap.cfv2"),
+    include_bytes!("../../tests/fixtures/topology/fixed-jet-bow.cfv2"),
+    include_bytes!("../../tests/fixtures/topology/fixed-loop-conflict.cfv2"),
+    include_bytes!("../../tests/fixtures/topology/fixed-closed.cfv2"),
+    include_bytes!("../../tests/fixtures/topology/fixed-broken-turn.cfv2"),
 ];
 fuzz_target!(|data: &[u8]| {
     if data.is_empty() || data.len() > 64 * 1024 {
@@ -219,8 +226,14 @@ fuzz_target!(|data: &[u8]| {
                     let target = paired.parameter_map().fields.target_range[0];
                     let _ = paired.query_at_target(target);
                     let _ = paired.gap_at_target(target);
-                    if let Some(trim) = &paired.coordinate_reference().edge_trim {
-                        for vertex in trim.vertex_tags {
+                    let first = paired.coordinate_reference();
+                    if let Some(vertices) = first
+                        .edge_trim
+                        .as_ref()
+                        .map(|v| v.vertex_tags)
+                        .or_else(|| first.fixed_trim.as_ref().map(|v| v.vertex_tags))
+                    {
+                        for vertex in vertices {
                             let _ = paired.endpoint_images(vertex);
                         }
                     }

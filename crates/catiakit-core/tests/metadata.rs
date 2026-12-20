@@ -474,7 +474,7 @@ fn metadata_json_round_trips_through_the_public_types() {
         serde_json::from_str(&json).unwrap();
     assert_eq!(back, result);
     let value: Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(value["report"]["schema_version"], 2);
+    assert_eq!(value["report"]["schema_version"], 5);
     assert_eq!(value["value"]["kind"], "part");
     assert_eq!(value["value"]["declared_type"], "CATPart");
     assert_eq!(

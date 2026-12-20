@@ -41,13 +41,30 @@ def replace(data, stream, value):
     return bytes(result)
 
 
-def rename(data, stream):
+def rename(data, streams, stream):
+    """Keep the two copies of a name consistent in absence tests."""
     result = bytearray(data)
     name = stream["name"].encode("utf-16le")
     start = stream["descriptor_file_offset"] - 3 - len(name)
     assert result[start:start+len(name)] == name
     result[start] = ord("X")
-    return bytes(result)
+    child_id = struct.unpack_from(">I", data, stream["descriptor_file_offset"] + 2)[0]
+    for owner in streams:
+        if owner["directory"] != stream["directory"]:
+            continue
+        if struct.unpack_from(">H", data, owner["descriptor_file_offset"] + 6)[0] != 1:
+            continue
+        table = bytearray(payload(data, owner))
+        row = 12
+        for _ in range(struct.unpack_from(">I", table, 8)[0]):
+            size, ident = struct.unpack_from(">II", table, row)
+            if ident == child_id:
+                pos = row + size - 2 - len(name)
+                assert table[pos:pos+len(name)] == stream["name"].encode("utf-16be")
+                table[pos+1] = ord("X")
+                return replace(result, owner, table)
+            row += size
+    raise ValueError("stream missing from storage child list")
 
 
 def inspect_document(data, cli):
@@ -64,8 +81,8 @@ def derived_cases(data, record, cli):
     preview = next(s for s in streams if s["name"] == "CATPreview")
     version_property = record["stream_audit"]["last_save_properties"][0]
     summary = next(s for s in streams if s["descriptor_file_offset"] == version_property["stream_descriptor_file_offset"])
-    assert inspect(rename(data, preview), cli)["previews"]["state"] == "not_found"
-    assert inspect(rename(data, summary), cli)["saved_by"]["state"] == "not_found"
+    assert inspect(rename(data, streams, preview), cli)["previews"]["state"] == "not_found"
+    assert inspect(rename(data, streams, summary), cli)["saved_by"]["state"] == "not_found"
 
     source = payload(data, summary)
     first_end = 34 + 25 + version_property["value_length"]

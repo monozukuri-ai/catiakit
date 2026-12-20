@@ -1,20 +1,23 @@
 # 標準幾何レコードの受理条件
 
-幾何の復号は、コンテナ検査で受理した入れ子ディレクトリ内の`MainDataStream`と`SurfacicReps`を対象とする。各名前で論理長が一意に最大のdescriptorを選ぶ。同率最大は未解決とし、先頭のdescriptorを採用しない。`inspect`は幾何を要求せず、`decode_geometry*`またはCLIの`decode`で解析を要求する。
+幾何の復号は入れ子ディレクトリの`MainDataStream`と`SurfacicReps`を対象とする。件数付きディレクトリではルート直下にある種別1の`SceneGraph`を特定し、その直下の種別2から原名が一致する2本を探す。同名の別の親、同名で種別が異なる項目は選ばない。親または対象の子が一意に決まらなければ未解決とする。親IDがない旧形式のみ、名前ごとに論理長が一意に最大のdescriptorを選ぶ。`inspect`は幾何を要求せず、`decode_geometry*`またはCLIの`decode`で解析を要求する。
 
 配置と文法の参考資料はcadmpeg projectの[CATIA仕様 §5・§12](https://github.com/cadmpeg/cadmpeg/blob/6289a0d31901aae9445fb99c4bbf7c8effd1d3f1/docs/formats/catia.md#5-standard-nested-v5_cfv2-topology-spine)、コミット`6289a0d31901aae9445fb99c4bbf7c8effd1d3f1`。[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)による資料を参考に独立実装した。今回の実装は一意な連続walkとcardinalityの照合に範囲を限定し、平面位置の根拠、未知定義・参照の保持、原子的なpopulation確定、リソース制限を追加した。
 
 ## Populationの検証
 
-1. 主ストリームで`(30|b0) 04 04 ff`から始まる8-byte行の連続runを列挙する。4-byte payloadはrun内で一致する必要がある。最大runが一意であることを確認する。
-2. 直後のcounted edge tableからdelimiterとcounted vertex tableまで順にwalkする。countはu8または`ff`＋u32 LE、handleは選定した幅のBE整数。通常形は幅2、compact形はkind 1の一つのedge tableで幅1〜3。複数の幅でwalkできる場合は未解決。
-3. vertex tableの宣言数だけ、`05 08 01`＋3×f32 LEを読む。有限値を要求する。他の位置の同じ署名は点にならない。
-4. FBB先頭までちょうど閉じる、面数と同数のtrim packet chainを選ぶ。通常のcount長、幅2のu16 BE長、packed two-stripを区別する。異なる完全chainがあれば未解決。
-5. 表現ストリームで、面数と同数のsurface recordに続き、edge行数と同数のsupport recordを持つ連続chainを選ぶ。face参照はそのpopulation内の範囲で検証する。複数の候補は未解決。
+1. 主ストリームで`(30|b0) 04 04 ff`から始まる8-byte行の連続部分を列挙する。後半4 bytesは全行共通、または各行が`ff`で始まる形を認める。`surface_uses[].raw_face_payload_hex`に元の順で保存し、色や材質の意味は割り当てない。
+2. 直後の辺表から区切り、頂点表までを順に読む。個数はu8または`ff`＋u32 LE、handleは選定した幅のBE整数。幅1では種別1の単独表または1→2の2表、幅2では種別1・2の表、幅3では種別1の単独表を認める。表の途中で幅を変更しない。
+3. 標準の区切りは`10 24 04 ff ff 00 00 00`。幅1・2で種別1の単独表または1→2の2表には`10 14 04 ff ff 00 00 00`も認める。全ての辺表で同じ区切りを要求する。頂点表では宣言数だけ`05 08 01`＋有限な3×f32 LEを読む。頂点表末尾の区切りも同一である必要があり、標準形に限り末尾の省略を許す。
+4. 辺と頂点まで読める候補が複数あれば、面数に差があっても`geometry.population_ambiguous`として各候補の面列先頭から頂点表末尾までの範囲を記録する。単なるマーカーの一致は候補にしない。
+5. 面列先頭で終わる、面数と同数のtrim packet chainを選ぶ。通常のcount長、幅2のu16 BE長、packed two-stripを区別する。異なる完全chainがあれば未解決とする。
+6. 表現ストリームで面数と同数のsurface recordに続き、辺の総数と同数のsupport recordを持つ連続列を選ぶ。face参照はそのpopulation内の範囲で検証する。
 
-候補のmarker列だけではrouteを選ばない。選定後はレコード長で進み、parameterやbounds内のmarker風バイトを次レコードとして読まない。現在は各stream pairの一つの最大populationに限定する。他のpopulationや保存文法はopaqueまたは未解決として残す。
+73 bytesの円筒の末尾47 bytesだけでも曲面レコードに見えることがある。2候補の先頭面の終端、support列の開始・終端が同一で、片方が円筒、もう片方がその末尾の47 bytesである場合に限り、外側の構造を照合する。先頭が`ff`、続くu32 LEがストリーム全長、続く9 bytesが`db 0f 49 3f a5 d4 68 53 00`で、その直後から円筒が始まり、末尾が頂点数と一致する昇順の割当ID列である場合に円筒を採用する。他の競合は保留する。
 
 ## 曲面と曲線
+
+carrier tagの後ろが`00 00 00`の場合はパラメータなしの47 bytesとして扱う。直後のbyteが`33`でもboundsの先頭に属する。boundsの有限性、寸法、末尾の向き、後続の面とsupportの連続性を確認し、曲面定義自体は未解決とする。
 
 analytic surfaceはu24 LEのcarrier tag、u16 BEのparameter長、`00 33`、kind、BE f32 parameter、40-byteのbounds、sense byteの順。kindと全長はplane `32/49`、cylinder `33/73`、cone `34/73`、sphere `35/65`、torus `38/77`。senseは`01`または`ff`として使用箇所に保持する。47-byte freeform coreは未知定義として保持する。
 

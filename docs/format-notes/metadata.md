@@ -1,6 +1,6 @@
 # 名前付きストリーム内のメタデータ
 
-メタデータ検査はコンテナ検査で受理した外側ディレクトリの`CATPropertySets`、`CATStorageProperty`、`CATDocumentProperty`、`CATPreview`だけを対象にする。物理extentを再構成してから論理位置で読み、取得範囲を元の物理範囲へ対応付ける。コンテナ・ディレクトリの余白、`Data`、内側ストリーム、任意のファイル内文字列からメタデータを採用しない。
+メタデータ検査では、まず外側ディレクトリの`CATPropertySets`、`CATStorageProperty`、`CATDocumentProperty`、`CATPreview`を読む。次に文書宣言と親子表から[製品・図面のオブジェクト](objects.md)を格納するストリームを決める。CATProductでは、同じ親の`Data`内で型と文書IDが一致するブロックを使う。物理extentを再構成してから論理位置で読み、取得範囲を元の物理範囲へ対応付ける。余白や任意のファイル内文字列から値を採用しない。
 
 保存値のタグと参照atomの参考資料は、cadmpeg projectの[CATIA形式資料 §3.3](https://github.com/cadmpeg/cadmpeg/blob/6289a0d31901aae9445fb99c4bbf7c8effd1d3f1/docs/formats/catia.md#33-finjpl-segments)、コミット`6289a0d31901aae9445fb99c4bbf7c8effd1d3f1`。[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)による資料を参考に独立実装した。FINJPLのマーカー探索ではなく、NIST入力の名前付きストリームを根拠に、以下の境界・順序の制約と未知領域の保持を追加した。2026年11月3日の拡張では、NISTの20件に加えてローカルの第三者サンプル65件（V5R12〜R21、非配布）で文法を照合した。
 
@@ -42,7 +42,7 @@ kind 2の型名で`DocumentInfo.kind`を決める。`CATPart`、`CATProduct`、`
 
 `CATDocumentProperty`は同じenvelopeとpreambleを持ち、論理位置126に`34 13 CATDocumentProperty 80 01 00 00 00 00`、`22`＋i32、`22`＋i32（宣言数）が続く。以後はentryの列で、最初のentryの前にクラス宣言`00 34 11 CATSymbolProperty`、最初のoctet arrayの前に`00 34 0d CATOctetArray`が一度だけ現れる。
 
-各entryは`e0 02 00 00 00 00`、`22`＋i32、`e0 03 00 00 00 00`、`22`＋i32のoctet数、octet数に達するまでの`3b`＋u8長＋bytes、`9f`、`22`または`23`＋i32が3個、`21`＋i16が2個、`9f`。3個目のi32はV5R14〜R17で`23`のタグを持つ。entryの列の後に`24`＋u32（V5R12では`22`＋u32）の表が続き、`9f`と`36 08 "FINJPL  "`で終わる。宣言数はentry数と一致せず、意味は割り当てない。数値とタグは`values`、`value_tags`、`shorts`、`index_table`、`index_tag`としてそのまま保持する。
+各entryは`e0 02 00 00 00 00`、`22`＋i32、`e0 03 00 00 00 00`、`22`＋i32のoctet数、octet数に達するまでの`3b`＋u8長＋bytes、`9f`、`22`または`23`＋i32が3個、`21`＋i16が2個、`9f`。3個目のi32はV5R14〜R17で`23`のタグを持つ。entryの列の後に`24`＋u32（V5R12では`22`＋u32）の表が続き、`9f`と`36 08 "FINJPL  "`で終わる。宣言数は一般にentry総数と異なる。対応するCATProductの照合時には、先頭の自文書を除いた件数と比較する。数値とタグは`values`、`value_tags`、`shorts`、`index_table`、`index_tag`としてそのまま保持する。
 
 octet payloadはlocatorで、u8長＋識別子、u32、u8長＋種別名、u32の残長、`05 DocId`、u16の残長、`01`、`04 File`、u8長＋文書型、任意でu16長＋pathの順。観測した種別名は`GenericLocate`（識別子`6f`）、`CATIA`（識別子は`03`＋16 byte UUID）、`CATWin`（識別子`Undef`）。残長はそれぞれ以後のbyte数と一致しなければならない。文書型は`CATPart`、`CATProduct`、`CATDrawing`、`CATMaterial`、`CATUnloadable`、`feat`を観測した。pathはUTF-8として解釈し、解釈できなければhexで保持する。文法に合わないpayloadはhexで保持し、`metadata.link_invalid`を警告する。
 
@@ -62,10 +62,10 @@ STC 5件には最初のEOIの後にもbytesがある。画像範囲は検証し�
 
 ## 状態と出典
 
-`saved_by`、`storage`、`links`、`previews`はそれぞれ`not_found`、`present`、`invalid`、`unsupported`等の状態を持つ。保存情報や宣言の矛盾は`conflicting`、リソース制限等で検査を完了できなければ`incomplete`となる。`incomplete`の検査では文書種別を確定しない。scope一覧、観測値、診断を合わせて確認する。`not_found`はこの実装が検査した文法上での未検出であり、文書全体の不存在を証明しない。
+`saved_by`、`storage`、`links`、`previews`はそれぞれ`not_found`、`present`、`invalid`、`unsupported`等の状態を持つ。保存情報や宣言の矛盾は`conflicting`、リソース制限等で検査を完了できなければ`incomplete`となる。`storage.state`が`incomplete`の場合は文書種別を確定しない。scope一覧、観測値、診断を合わせて確認する。`not_found`はこの実装が検査した文法上での未検出であり、文書全体の不存在を証明しない。
 
 `StreamSpan`は数値stream ID、論理開始・長さ、論理順の物理範囲列を持つ。断片化した値を包含する単一物理範囲に置き換えない。未知の内容はscopeのopaque rangeとして残し、元の入力と対応付けて回収できる。JSONには画像本体を入れない。
 
-## 未対応のまま残す項目
+## 製品属性と図面文字
 
-`CATProdCont`の本体（OSMX/SPEC形式）には`_PartNumber`、`_Nomenclature`、`_Revision`、`_DescriptionRef`の属性名と、Part Numberらしき文字列が隣接して保存されている。属性と値を結ぶ参照文法を解読していないため、文字列の隣接だけでPart Number等を割り当てない。ディレクトリ内の`@Cont_`、`6...`で始まるstream名は、UTF-16の長さ語を名前の先頭文字として読んだものである。名前の修正はコンテナ照合の記録と合わせて別途行う。
+対応するOSMX形式では、`product_objects`または`drawing_objects`のscopeに検査結果を記録する。製品と図面の値は`metadata.product`と`metadata.drawing`に分けて格納する。リンク先や表示文字列の一部が未確定なら当該scopeだけを`incomplete`とし、文書種別と読み取れた値を保持する。対象ストリームの決定方法、参照の照合条件、未対応範囲は[製品・図面のオブジェクト](objects.md)を参照。

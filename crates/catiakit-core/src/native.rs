@@ -3,7 +3,10 @@
 use crate::{
     Diagnostic, DiagnosticCode as Code, ParseLimits, Severity, SourceLocation,
     binary::ByteReader,
-    container::{ContainerInfo, DirectoryKind, FileRange, StreamInfo, reconstruct_stream},
+    container::{
+        ContainerInfo, DirectoryInfo, DirectoryKind, EntryKind, FileRange, StreamInfo,
+        reconstruct_stream,
+    },
     geometry::*,
     metadata::StreamSpan,
 };
@@ -109,6 +112,7 @@ impl<'a> View<'a> {
     }
 }
 const DELIMITER: &[u8] = &[0x10, 0x24, 4, 255, 255, 0, 0, 0];
+const ALT_DELIMITER: &[u8] = &[0x10, 0x14, 4, 255, 255, 0, 0, 0];
 fn fbb(bytes: &[u8], p: usize) -> bool {
     bytes
         .get(p..p + 4)
@@ -138,6 +142,7 @@ fn walk_spine(
     let mut p = end;
     let mut tables = Vec::new();
     let mut edges = Vec::new();
+    let mut delimiter = None;
     loop {
         budget.work(1, p)?;
         if v.byte(p)? != 1 || !matches!(v.byte(p + 1)?, 1 | 2) {
@@ -145,6 +150,14 @@ fn walk_spine(
         }
         let table = p;
         let kind = v.byte(p + 1)?;
+        // The compact one-byte form admits kind 1 optionally followed
+        // by kind 2. Keep the two- and three-byte grammars distinct.
+        match width {
+            1 if matches!((tables.len(), kind), (0, 1) | (1, 2)) => {}
+            2 => {}
+            3 if tables.is_empty() && kind == 1 => {}
+            _ => return Err(bad(table)),
+        }
         p += 2;
         let count = v.count(&mut p)?;
         if count == 0 || count > v.bytes.len().saturating_sub(p) / (2 + 2 * width as usize) {
@@ -159,7 +172,7 @@ fn walk_spine(
             }
             p += 1;
             let arity = v.count(&mut p)?;
-            if arity < 2 {
+            if arity < 2 || arity > v.bytes.len().saturating_sub(p) / width as usize {
                 return Err(bad(p));
             }
             budget.work(arity as u64, p)?;
@@ -167,19 +180,19 @@ fn walk_spine(
             p += arity * width as usize;
             edges.push((row, p));
         }
-        if v.take(p, 8)? != DELIMITER {
+        let marker = v.take(p, 8)?;
+        if !matches!(marker, DELIMITER | ALT_DELIMITER)
+            || delimiter.is_some_and(|d| d != marker)
+            || (marker == ALT_DELIMITER
+                && (width == 3 || !matches!((tables.len(), kind), (0, 1) | (1, 2))))
+        {
             return Err(bad(p));
         }
+        delimiter = Some(marker);
         p += 8;
         tables.push((table, p));
-        if width != 2 && (tables.len() != 1 || kind != 1) {
-            return Err(bad(p));
-        }
         if v.take(p, 2)? == [1, 6] {
             break;
-        }
-        if width != 2 {
-            return Err(bad(p));
         }
     }
     let vertex_start = p;
@@ -203,8 +216,13 @@ fn walk_spine(
         vertices.push((p, xyz));
         p += 15;
     }
-    if v.bytes.get(p..p + 8) == Some(DELIMITER) {
+    let trailing = v.bytes.get(p..p + 8);
+    if trailing == delimiter {
         p += 8;
+    } else if delimiter == Some(ALT_DELIMITER)
+        || matches!(trailing, Some(DELIMITER | ALT_DELIMITER))
+    {
+        return Err(bad(p));
     }
     Ok(Spine {
         face_start: start,
@@ -219,8 +237,16 @@ fn walk_spine(
     })
 }
 
-fn select_spine(v: &View<'_>, budget: &mut Budget<'_>) -> Result<Spine> {
-    let mut runs = Vec::new();
+// A run of face markers by itself is weak evidence. Require the immediately
+// following counted edges and vertices to close. A smaller second population
+// is just as significant as a tie, even when only the larger one has trims.
+fn select_spine(
+    v: &View<'_>,
+    budget: &mut Budget<'_>,
+    candidates: &mut Vec<(usize, usize)>,
+) -> Result<Spine> {
+    let mut selected = None;
+    let mut error = failure(Code::GeometryLayoutUnsupported, 0);
     let mut p = 0;
     while p + 8 <= v.bytes.len() {
         budget.work(1, p)?;
@@ -231,55 +257,38 @@ fn select_spine(v: &View<'_>, budget: &mut Budget<'_>) -> Result<Spine> {
         let start = p;
         let payload = v.take(p + 4, 4)?;
         let mut consistent = true;
+        let mut marked = true;
         while p + 8 <= v.bytes.len() && fbb(v.bytes, p) {
             budget.work(1, p)?;
-            if v.take(p + 4, 4)? != payload {
-                consistent = false;
-            }
+            let word = v.take(p + 4, 4)?;
+            consistent &= word == payload;
+            marked &= word[0] == 0xff;
             p += 8;
         }
-        budget.count(runs.len() + 1, start)?;
-        runs.push((start, p, consistent));
-    }
-    let maximum = runs
-        .iter()
-        .map(|(a, b, _)| b - a)
-        .max()
-        .ok_or_else(|| failure(Code::GeometryLayoutUnsupported, 0))?;
-    let largest: Vec<_> = runs
-        .into_iter()
-        .filter(|(a, b, _)| b - a == maximum)
-        .collect();
-    if largest.len() != 1 {
-        return Err(failure(Code::GeometryPopulationAmbiguous, largest[0].0));
-    }
-    let (start, end, consistent) = largest[0];
-    if !consistent {
-        return Err(bad(start));
-    }
-    budget.count((end - start) / 8, start)?;
-    let mut candidates = Vec::new();
-    let mut saved_error = None;
-    for width in 1..=3 {
-        match walk_spine(v, start, end, width, budget) {
-            Ok(spine) => candidates.push(spine),
-            Err(e)
-                if e.code == Code::GeometryStepLimitExceeded
-                    || e.code == Code::ReadLimitExceeded =>
-            {
-                return Err(e);
+        budget.count((p - start) / 8, start)?;
+        for width in 1..=3 {
+            match walk_spine(v, start, p, width, budget) {
+                Ok(spine) => {
+                    budget.count(candidates.len() + 1, start)?;
+                    candidates.push((start, spine.vertex_end));
+                    // A well-framed group with unknown face words still
+                    // competes with any other group in this stream.
+                    if consistent || marked {
+                        selected = Some(spine);
+                    }
+                }
+                Err(e) if e.code.is_resource_limit() => return Err(e),
+                Err(e) => error = e,
             }
-            Err(e) => saved_error = Some(e),
         }
     }
-    if candidates.len() != 1 {
-        return Err(if candidates.len() > 1 {
-            failure(Code::GeometryPopulationAmbiguous, start)
-        } else {
-            saved_error.unwrap_or_else(|| bad(end))
-        });
+    if candidates.len() > 1 {
+        return Err(failure(Code::GeometryPopulationAmbiguous, candidates[1].0));
     }
-    Ok(candidates.remove(0))
+    if candidates.is_empty() {
+        return Err(error);
+    }
+    selected.ok_or_else(|| bad(candidates[0].0))
 }
 
 #[derive(Clone, PartialEq)]
@@ -459,7 +468,11 @@ fn surface(v: &View<'_>, p: usize) -> Result<Surface> {
     let header = v.take(p + 3, 5)?;
     let length = u16::from_be_bytes([header[0], header[1]]) as usize;
     let kind = header[4];
-    let (size, n) = if header[2..4] == [0, 0x33] {
+    let (size, n) = if header[..3] == [0, 0, 0] {
+        // With no parameters the next byte already belongs to the bounds.
+        // Its value (including 0x33) cannot introduce an analytic tag.
+        (47, 0)
+    } else if header[2..4] == [0, 0x33] {
         match (kind, length) {
             (0x32, 2) => (49, 0),
             (0x33 | 0x34, 26) => (73, 6),
@@ -467,8 +480,6 @@ fn surface(v: &View<'_>, p: usize) -> Result<Surface> {
             (0x38, 30) => (77, 7),
             _ => return Err(bad(p)),
         }
-    } else if v.take(p + 3, 3)? == [0, 0, 0] {
-        (47, 0)
     } else {
         return Err(bad(p));
     };
@@ -536,6 +547,63 @@ struct Roster {
     support_start: usize,
     end: usize,
 }
+// A trailing allocation roster only identifies vertices when it covers the
+// entire suffix with one strictly increasing tag per counted vertex.
+fn vertex_identities(
+    v: &View<'_>,
+    start: usize,
+    count: usize,
+    budget: &mut Budget<'_>,
+) -> Result<Option<Vec<u32>>> {
+    if v.bytes.len().checked_sub(start) != count.checked_mul(7) {
+        return Ok(None);
+    }
+    let mut ids = Vec::new();
+    for i in 0..count {
+        let p = start + i * 7;
+        budget.work(1, p)?;
+        if v.byte(p)? != 0x54 || v.take(p + 4, 3)? != [0, 0, 0] {
+            return Ok(None);
+        }
+        let tag = v.tag(p + 1)?;
+        if ids.last().is_some_and(|previous| *previous >= tag) {
+            return Ok(None);
+        }
+        ids.push(tag);
+    }
+    Ok(Some(ids))
+}
+
+// In this sized envelope the last 47 bytes of a 73-byte cylinder can
+// masquerade as a second first surface. Only discard that exact suffix
+// interpretation when both ends of the enclosing roster are verified.
+fn framed_cylinder(
+    v: &View<'_>,
+    spine: &Spine,
+    first: &Roster,
+    suffix: &Roster,
+    budget: &mut Budget<'_>,
+) -> Result<bool> {
+    const HEADER_TAIL: &[u8] = &[0xdb, 0x0f, 0x49, 0x3f, 0xa5, 0xd4, 0x68, 0x53, 0];
+    let start = 5 + HEADER_TAIL.len();
+    let Ok(length) = u32::try_from(v.bytes.len()) else {
+        return Ok(false);
+    };
+    if first.surface_start != start
+        || first.surfaces[0].kind != 0x33
+        || suffix.surfaces[0].kind != 0
+        || first.surfaces[0].end != suffix.surfaces[0].end
+        || first.support_start != suffix.support_start
+        || first.end != suffix.end
+        || v.byte(0)? != 0xff
+        || v.take(1, 4)? != length.to_le_bytes()
+        || v.take(5, HEADER_TAIL.len())? != HEADER_TAIL
+    {
+        return Ok(false);
+    }
+    Ok(vertex_identities(v, first.end, spine.vertices.len(), budget)?.is_some())
+}
+
 fn select_roster(v: &View<'_>, spine: &Spine, budget: &mut Budget<'_>) -> Result<Roster> {
     let mut candidates = Vec::new();
     for start in 0..v.bytes.len().saturating_sub(46) {
@@ -574,11 +642,19 @@ fn select_roster(v: &View<'_>, spine: &Spine, budget: &mut Budget<'_>) -> Result
         match attempt {
             Ok(roster) => {
                 budget.count(candidates.len() + 1, start)?;
+                if candidates.len() == 2 {
+                    return Err(failure(Code::GeometryPopulationAmbiguous, start));
+                }
                 candidates.push(roster);
             }
             Err(e) if e.code.is_resource_limit() => return Err(e),
             Err(_) => {}
         }
+    }
+    if let [first, suffix] = candidates.as_slice()
+        && framed_cylinder(v, spine, first, suffix, budget)?
+    {
+        candidates.pop();
     }
     if candidates.len() != 1 {
         return Err(failure(
@@ -730,6 +806,7 @@ fn circle_axis(s: &Support, surfaces: &[SurfaceGeometry]) -> Option<Vec3> {
 }
 
 struct PopulationInput<'a, 'b> {
+    main: &'a View<'b>,
     surf: &'a View<'b>,
     main_stream: &'a StreamInfo,
     surf_stream: &'a StreamInfo,
@@ -745,6 +822,7 @@ fn emit(
     model: &mut GeometryModel,
 ) -> Result<()> {
     let PopulationInput {
+        main,
         surf,
         main_stream,
         surf_stream,
@@ -817,27 +895,7 @@ fn emit(
     }
     let mut known_main = Vec::new();
     let mut known_surf = Vec::new();
-    // A complete trailing roster with matching cardinality and strictly
-    // increasing identities supplies positional allocation identity, not edges.
-    let identities = (|| {
-        if surf.bytes.len().checked_sub(roster.end)? != spine.vertices.len() * 7 {
-            return None;
-        }
-        let mut ids = Vec::new();
-        for i in 0..spine.vertices.len() {
-            let p = roster.end + i * 7;
-            if surf.bytes.get(p) != Some(&0x54) || surf.bytes.get(p + 4..p + 7) != Some(&[0, 0, 0])
-            {
-                return None;
-            }
-            let tag = surf.tag(p + 1).ok()?;
-            if ids.last().is_some_and(|previous| *previous >= tag) {
-                return None;
-            }
-            ids.push(tag);
-        }
-        Some(ids)
-    })();
+    let identities = vertex_identities(surf, roster.end, spine.vertices.len(), budget)?;
     for (i, (p, position)) in spine.vertices.iter().enumerate() {
         budget.work(1, *p)?;
         known_main.push((*p, *p + 15));
@@ -892,6 +950,7 @@ fn emit(
         model.surface_uses.push(SurfaceUse {
             population_id,
             face_ordinal: i as u32,
+            raw_face_payload_hex: hex(main.take(spine.face_start + i * 8 + 4, 4)?),
             definition_id: id,
             orientation_sign: s.sense,
             body_id: None,
@@ -1056,6 +1115,33 @@ fn opaque(
     Ok(())
 }
 
+fn geometry_streams<'a>(
+    container: &'a ContainerInfo,
+    directory: &DirectoryInfo,
+) -> Option<(&'a StreamInfo, &'a StreamInfo)> {
+    let streams = directory
+        .stream_ids
+        .iter()
+        .map(|&id| &container.streams[id as usize]);
+    if streams.clone().any(|s| s.entry.is_some()) {
+        let scene = container.child(directory.id, 2, EntryKind::Storage, "SceneGraph")?;
+        let parent = scene.entry.as_ref()?.id;
+        return Some((
+            container.child(directory.id, parent, EntryKind::Stream, "MainDataStream")?,
+            container.child(directory.id, parent, EntryKind::Stream, "SurfacicReps")?,
+        ));
+    }
+    // Uncounted descriptors do not expose a parent id.
+    let select = |name: &str| {
+        let named = streams.clone().filter(|s| s.name.as_deref() == Some(name));
+        let longest = named.clone().map(|s| s.logical_length).max()?;
+        let mut best = named.filter(|s| s.logical_length == longest);
+        let first = best.next()?;
+        best.next().is_none().then_some(first)
+    };
+    Some((select("MainDataStream")?, select("SurfacicReps")?))
+}
+
 pub(crate) fn decode(
     data: &[u8],
     container: &ContainerInfo,
@@ -1073,20 +1159,7 @@ pub(crate) fn decode(
         if directory.kind != DirectoryKind::Nested {
             continue;
         }
-        let select = |name: &str| {
-            let streams: Vec<_> = container
-                .streams
-                .iter()
-                .filter(|s| s.directory_id == directory.id && s.name.as_deref() == Some(name))
-                .collect();
-            let maximum = streams.iter().map(|s| s.logical_length).max()?;
-            let best: Vec<_> = streams
-                .into_iter()
-                .filter(|s| s.logical_length == maximum)
-                .collect();
-            if best.len() == 1 { Some(best[0]) } else { None }
-        };
-        let (Some(main), Some(surf)) = (select("MainDataStream"), select("SurfacicReps")) else {
+        let Some((main, surf)) = geometry_streams(container, directory) else {
             model.unresolved.push(UnresolvedGeometry {
                 code: Code::GeometryPopulationAmbiguous,
                 subject_id: None,
@@ -1119,14 +1192,16 @@ pub(crate) fn decode(
         };
         let mut staged = GeometryModel::default();
         let mut error_stream = Some(main.id);
+        let mut candidates = Vec::new();
         let attempt = (|| {
-            let spine = select_spine(&mv, &mut budget)?;
+            let spine = select_spine(&mv, &mut budget, &mut candidates)?;
             let trims = select_trims(&mv, &spine, &mut budget)?;
             error_stream = Some(surf.id);
             let roster = select_roster(&sv, &spine, &mut budget)?;
             error_stream = None;
             emit(
                 PopulationInput {
+                    main: &mv,
                     surf: &sv,
                     main_stream: main,
                     surf_stream: surf,
@@ -1144,13 +1219,24 @@ pub(crate) fn decode(
             if e.code.is_resource_limit() {
                 return Err(Box::new(diagnostic(e, error_stream, Severity::Error)));
             }
-            model.unresolved.push(UnresolvedGeometry {
-                code: e.code,
-                subject_id: None,
-                source: None,
-                native_tag: None,
-                candidates: Vec::new(),
-            });
+            let mut unresolved = |span| {
+                model.unresolved.push(UnresolvedGeometry {
+                    code: e.code,
+                    subject_id: None,
+                    source: span,
+                    native_tag: None,
+                    candidates: Vec::new(),
+                });
+            };
+            if candidates.len() > 1 {
+                for (start, end) in candidates {
+                    let span = source(main, start, end, &mut budget)
+                        .map_err(|e| Box::new(diagnostic(e, Some(main.id), Severity::Error)))?;
+                    unresolved(Some(span));
+                }
+            } else {
+                unresolved(None);
+            }
             for stream in [main, surf] {
                 model.opaque_ranges.push(
                     source(stream, 0, stream.logical_length as usize, &mut budget)

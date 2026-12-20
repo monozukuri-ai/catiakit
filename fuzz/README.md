@@ -79,11 +79,12 @@ cargo +nightly-2026-02-02 fuzz run geometry -- -max_total_time=30 -max_len=65536
 
 ## Topology target
 
-`topology` uses selectors divisible by 4 for a complete CFV2 input. Other
-selectors choose a fixed box, cylinder, through-hole, cone-pole, or sphere-pole
-envelope and apply three-byte `(u16 LE offset, xor byte)` patches throughout
-it. Localized changes retain enough framing to exercise indexed bindings, mesh
-boundaries, UV paths, native UV records, bindings and validation. The harness
+`topology` uses a first byte divisible by 4 for a complete CFV2 input.
+Otherwise the upper six bits and a second byte select a synthetic fixture,
+including fixed-width tensors and paired UV jets. Each subsequent three-byte
+`(u16 LE offset, xor byte)` patch changes the selected envelope. Localized
+changes retain enough framing to exercise indexed bindings, mesh boundaries,
+native UV records, endpoint queries and validation. The harness
 permits more topology work steps than the parser default while retaining its
 byte and record caps; every retained partial and completed body is revalidated.
 
@@ -94,8 +95,9 @@ dest = Path('fuzz/corpus/topology')
 dest.mkdir(parents=True, exist_ok=True)
 for source in Path('tests/fixtures/topology').glob('*.cfv2'):
     (dest / source.name).write_bytes(bytes([0])+source.read_bytes())
-for selector in (1, 2, 3, 5, 9):
-    (dest / f'structured-{selector}').write_bytes(bytes([selector]))
+count = Path('fuzz/fuzz_targets/topology.rs').read_text().count('include_bytes!(')
+for i in range(count):
+    (dest / f'structured-{i}').write_bytes(bytes([4 * (i % 64) + 1, i // 64]))
 PY
 cargo +nightly-2026-02-02 fuzz run topology -- -max_total_time=30 -max_len=65536 -timeout=3 -rss_limit_mb=512
 ```

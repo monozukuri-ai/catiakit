@@ -1,11 +1,13 @@
 """Adversarial acquisition and pairing checks for the corpus tooling."""
+import hashlib
 import io
 from pathlib import Path
 import tempfile
 import unittest
 from zipfile import ZipFile, ZipInfo
 
-from corpus import case_info, check_archive, header_inventory, pair_candidates, selected_members, step_inventory
+from corpus import (DATA, case_info, check_archive, header_inventory, pair_candidates, preview_payload,
+                    preview_target, selected_members, step_inventory)
 
 
 class CorpusTests(unittest.TestCase):
@@ -58,6 +60,31 @@ class CorpusTests(unittest.TestCase):
         self.assertFalse(result["directory_ends_at_eof"])
         self.assertFalse(result["nested_candidates"][0]["directory_valid"])
         self.assertEqual(header_inventory(b"short")["magic_valid"], False)
+
+    def test_preview_payload_follows_recorded_extents_and_hash(self):
+        jpeg = b"\xff\xd8image\xff\xd9"
+        payload = b"\0\0\0\0" + jpeg
+        data = b"xx" + payload[:5] + b"gap" + payload[5:] + b"tail"
+        stream = {"name": "CATPreview", "directory": "outer", "descriptor_file_offset": 100,
+                  "size_bytes": len(payload), "extents": [
+                      {"file_offset": 2, "size_bytes": 5, "logical_offset": 0},
+                      {"file_offset": 10, "size_bytes": len(payload) - 5, "logical_offset": 5}]}
+        audit = {"streams": [stream]}
+        preview = {"stream_descriptor_file_offset": 100, "jpeg_logical_offset": 4,
+                   "size_bytes": len(jpeg), "sha256": hashlib.sha256(jpeg).hexdigest(),
+                   "path": "data/corpus/previews/" + "ab" * 32 + "-100.jpg"}
+        self.assertEqual(preview_payload(data, audit, preview), jpeg)
+        for bad_data, bad_audit, bad_preview in [
+                (data, audit, {**preview, "sha256": "0" * 64}),
+                (data[:-5], audit, preview),
+                (data, {"streams": []}, preview),
+                (data, {"streams": [{**stream, "directory": "nested"}]}, preview)]:
+            with self.assertRaises(ValueError):
+                preview_payload(bad_data, bad_audit, bad_preview)
+        record = {"sha256": "ab" * 32}
+        self.assertEqual(preview_target(record, preview), DATA / "previews" / ("ab" * 32 + "-100.jpg"))
+        with self.assertRaises(ValueError):
+            preview_target(record, {**preview, "path": "data/corpus/previews/other.jpg"})
 
     def test_step_counts_and_exact_data_hash_handle_non_ascii_header(self):
         data = b"ISO-10303-21;HEADER;/*\xff*/FILE_SCHEMA(('CONFIG_CONTROL_DESIGN'));ENDSEC;DATA;#1=PLANE('',#2);ENDSEC;END-ISO-10303-21;"

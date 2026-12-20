@@ -258,7 +258,7 @@ fn chunk_boundaries_do_not_change_inspection_or_json() {
         serde_json::to_string(&streaming).unwrap()
     );
     let encoded = serde_json::to_value(&memory).unwrap();
-    assert_eq!(encoded["report"]["schema_version"], 2);
+    assert_eq!(encoded["report"]["schema_version"], 5);
     assert_eq!(encoded["report"]["status"], "partial");
     assert_eq!(encoded["value"]["kind"], "unknown");
     let restored: catiakit_core::ParseOutcome<catiakit_core::DocumentInfo> =

@@ -6,9 +6,10 @@ catiakit reads the CFV2 container of CATPart, CATProduct and CATDrawing
 documents without CATIA, a commercial SDK, or a geometry kernel. It reports
 directories, named streams and physical extents, the declared document type,
 saved-by versions, typed property sets, application containers, the document
-link table, and stored JPEG previews. It reconstructs a stream or extracts a
-preview while retaining source positions, and it decodes a supported subset of
-CATPart geometry and indexed B-rep topology.
+link table, and stored JPEG previews. For supported object streams it also
+reads product attributes, named assembly instances and drawing text. It can
+reconstruct a stream, extract a preview and decode a subset of CATPart
+geometry and indexed B-rep topology.
 
 Every report separates what was admitted from what remains unknown. Unknown
 fields and byte ranges stay visible, coverage is reported per feature, and
@@ -23,6 +24,8 @@ Build and run with the Rust toolchain selected by the repository:
 ```sh
 cargo run -p catiakit-cli -- inspect path/to/model.CATPart
 cargo run -p catiakit-cli -- inspect path/to/model.CATPart --json
+cargo run -p catiakit-cli -- inspect path/to/assembly.CATProduct --json
+cargo run -p catiakit-cli -- inspect path/to/sheet.CATDrawing --json
 cargo run -p catiakit-cli -- dump-stream path/to/model.CATPart --stream-id 0 -o stream.bin
 cargo run -p catiakit-cli -- extract-preview path/to/model.CATPart -o preview.jpg
 cargo run -p catiakit-cli -- decode path/to/model.CATPart --json -o geometry.json
@@ -51,6 +54,21 @@ The link table lists the document's own save path, its feature catalogs, and
 for assemblies the saved paths of their components. `not_found` means no value
 was admitted in the inspected scopes; it does not establish absence throughout
 an unknown native document.
+
+In `inspect --json`, read `value.metadata` for the following optional fields.
+
+| JSON path under `value.metadata` | Meaning |
+| --- | --- |
+| `product.part_number.value` | Stored CATPart or CATProduct number. Optional attributes include `revision` and `nomenclature`. |
+| `product.instances[]` | Named children in component order. A verified `link_ordinal` indexes `links.items`. |
+| `product.instances[].position_candidates[]` | Twelve finite `components` in stored order. Units and coordinate convention remain unverified. |
+| `drawing.texts[]` | Texts in native record order. Join `view_id` to `drawing.views[].source.entity_id` and `sheet_id` to `drawing.sheets[].source.entity_id`. |
+
+Each stored string includes the original selector and dictionary byte ranges.
+Drawing text includes `rtf.value` and a plain `text` for supported formatting.
+A null `text` indicates unsupported formatting. An empty string represents
+an empty text run. See the [object format notes](docs/format-notes/objects.md)
+for the supported layouts and ownership checks.
 
 `inspect` keeps geometry `not_requested`. Use `decode` to request the supported
 carrier subset. Its JSON separates definitions, serialized uses, native tags,
@@ -91,10 +109,20 @@ println!("{:?}", outcome.report.status);
 `ParseReport`. `DocumentInfo` carries the derived `kind` and the
 `declared_type` string; its `MetadataInfo` separates `saved_by`, `storage`
 (document declaration, saved name, containers), `property_sets`, `links`,
-`previews`, and per-stream `scopes`. JSON reports include a schema version,
+`product`, `drawing`, `previews` and per-stream `scopes`. JSON reports include a schema version,
 per-feature coverage, stable diagnostic codes, and byte positions where
 available. Branch on diagnostic codes and coverage rather than message text or
 the presence of a value.
+
+Report schema 5 adds fixed-width edge trims, a revolution support and the
+`native_jet` pcurve. Completed populations in this profile also retain
+their indexed boundaries for source replay. Schema 4 added the two optional
+object records. The directory-local
+`entry` on counted stream descriptors was introduced in schema 3.
+Use `stream.id` for extraction. For a native lookup, pass the directory id,
+parent entry id, `EntryKind` and exact raw name to `ContainerInfo::child`.
+The display name omits the optional control prefix. Existing consumers that
+keyed on a spurious leading length character should rebuild their name indexes.
 
 The core also accepts byte slices and `Read` sources through `inspect` and
 `inspect_reader`. `binary::ByteReader` provides bounded borrowed reads with
@@ -127,7 +155,8 @@ boundary embeddings. Native face signs and derived chart senses remain
 separate. Unsupported and degenerate boundaries retain diagnostics and source
 ranges. `topology.native_uv` and `topology.native_boundary_uv` retain the
 stored UV programs, parameter maps and their source bindings with evaluation
-helpers; these are source evidence, not healed edges.
+helpers. [Sampling a shared edge](docs/development.md#sampling-a-shared-edge)
+shows how to compare its 3D curve with each face's saved UV curve.
 
 See [development](docs/development.md) for build checks, fixtures and the
 corpus checks, and the [changelog](CHANGELOG.md) for report schema changes.

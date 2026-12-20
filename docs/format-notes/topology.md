@@ -8,9 +8,18 @@
 
 ## Handleと頂点の結び付け
 
-選定したMainDataStreamのtrim chainより前だけを走査する。`ff ff 02 00 01 ff`に続くu32 LEのentry数、`ff`、補助u32、3 zero bytes、coding modeを読む。mode 1はentry数×3のf32 LE。mode 0はceil(entry数/4)のcontrol bytes、`ff`、scalar数u32 LE、f32 LE scalar列。2-bit controlをLSBから取り出し、0=XYZ、1=前値の全成分再利用、2=XY再利用・Z読み取り、3=X再利用・YZ読み取りとする。最初は0、scalar消費数は宣言と完全一致、座標は有限値である必要がある。
+選定した`MainDataStream`のtrim chainより前だけを走査する。`ff ff 02 00 01`の後に座標数、補助値、ゼロ3 bytes、coding modeが続く。座標数、補助値、mode 0のscalar数は各々独立に1 byteで読み、値が`ff`なら後続のu32 LEを使う。handle幅から個数の表現を推定しない。
 
-補助u32は意味未確定で保持する。参考資料の二つのcountが近いという記述は受理条件にしない。CTC03はentry数2,934、補助値2,870で、差は64である。
+mode 1は座標数×3のf32 LE。mode 0はceil(座標数/4)のcontrol bytes、scalar数、f32 LE scalar列。直前の座標の初期値を原点とし、先頭を含む各行に下位から2 bitsずつ割り当てる。
+
+| コード | 引き継ぐ成分 | 読む成分 |
+| --- | --- | --- |
+| 0 | なし | XYZ |
+| 1 | XYZ | なし |
+| 2 | XY | Z |
+| 3 | X | YZ |
+
+scalar列を宣言範囲内で過不足なく読み、全座標に有限値を要求する。補助値は`uninterpreted_auxiliary_word`に保持する。座標数との近さは受理条件にしない。CTC03は座標数2,934、補助値2,870である。
 
 全edge/trim handleがtable範囲内であることを確認する。edge行の最初と最後のhandleが示す座標を、counted native vertexのbinary32表現にbit単位で照合する。全native vertexを覆う候補表が一つだけ必要。同じ位置のnative vertexが複数なら、座標を統合せず未解決にする。最寄り点、丸めた座標、推測したnative IDを使わない。index tableは端点の結び付けと幾何整合性の確認に使い、曲面や曲線のcarrier定義を置き換えない。
 
@@ -18,7 +27,7 @@
 
 packetのA独立三角形、B strip、C fanを展開する。stripは交互にwindingを反転する。同じhandleを繰り返す縮退三角形は境界を供給しない。異なるhandleは座標が等しくても統合しない。三角形の内部共有辺は逆方向で2使用、境界は1使用を要求し、3使用以上や同方向の内部共有を拒否する。残った境界は各handleで入出次数1の閉じたcycleに限る。
 
-cycle上のnative endpoint位置を候補として、全境界segmentを一度ずつ覆うphysical-edge配置を探索する。fullの複数edge tableでは両端portを除いた列、compact単一tableでは全列を、順方向または逆方向で照合する。handleが異なっても、indexed座標のbit単位で一致するaliasを対応付けられる。三角形incidenceではaliasを統合しない。fullでarity 2のlineは、対応する全sampleの共線性とnative endpoint区間も必要。native pointと一致する中間sampleがあることだけでは辺を分割しない。全配置が一意で、全edge incidenceが満たされる必要がある。
+cycle上のnative endpoint位置を候補として、全境界segmentを一度ずつ覆うphysical-edge配置を探索する。幅1の2表を含む複数edge tableでは両端portを除いた列、compact単一tableでは全列を、順方向または逆方向で照合する。handleが異なっても、indexed座標のbit単位で一致するaliasを対応付けられる。三角形incidenceではaliasを統合しない。fullでarity 2のlineは、対応する全sampleの共線性とnative endpoint区間も必要。native pointと一致する中間sampleがあることだけでは辺を分割しない。全配置が一意で、全edge incidenceが満たされる必要がある。
 
 異なる二つのserialized face slotは両ownerを制約する。repeated slotは一つの既知ownerを制約し、完全indexed occurrenceによってもう一つのownerを復元できる。raw slotは変更しない。1使用または2使用の条件、known ownerの包含、全cycleの閉鎖を確認し、repeated slotだけでseamと断定しない。
 
@@ -34,13 +43,15 @@ planeは直交chart、cylinderは角度と軸方向、coneは角度と母線距�
 
 ## 所有関係と未対応
 
+複数の入れ子のうち未解決のものがある場合、復元できたグラフは残し、bodyの`export_eligible`はfalseとする。一部だけを文書全体の完了として報告しない。
+
 body→region→shell→face→loop→coedge、edge→vertex/curve、coedge→pcurve/surfaceをIDで結ぶ。1使用edgeはopen、2使用はradial pair。vertex linkが一つのcycleまたはpathとなることを確認し、bow-tieや分岐を拒否する。shellの連結性、閉鎖とEuler characteristic `V-E+Σ(2-loop数)`を検証する。`validate_topology`は公開・JSON復元したIRでも参照、所有、UV chain、liftを再検証するが、出典を認証する機能ではない。
 
 `closed_shell`と`open_shell`を区別し、`solid_validated`は常にfalse。open shellの作者意図は未解読で、`expected_closure`は呼び出し側の条件である。条件不一致はグラフを残しつつexportを保留する。`export_eligible`は後続の外部検証アダプタへ渡す候補を表し、製造可能性を表さない。
 
 明示的line supportの端点が同じnative vertexで、異なるhandleが円錐apexまたは球poleの連続runを示す場合だけ、`Point` locusと非零のUV区間を保持する。一つのpolar run、極上の同一点、対応するcollapsed occurrence、前後の非特異境界が必要。vertex linkはcollapsed useを越えて接続し、Euler計算はcollapsed edgeを1-cellから除く。他のゼロ長occurrenceは`topology.degenerate_uv_unresolved`で保留する。このproductionの正例は構築fixtureであり、native保存例は未認定。
 
-freeformと一般的な交線support、複数polar run、horn/spindle torus、material nestingは未対応。解析UVが未完了でも、完全に復元した端点・ordered cycle・incidenceは`boundaries`へ残し、`validate_boundaries`で再検証できる。これはexportable bodyではない。失敗したpopulationの幾何変更・完成topologyは確定しない。bytes/records/workの制限停止はrejected。既に確定した別populationの証拠は保持する。
+一般の自由曲面トリムと交線support、複数polar run、horn/spindle torus、material nestingは未対応。解析UVが未完了でも、完全に復元した端点・ordered cycle・incidenceは`boundaries`へ残し、`validate_boundaries`で再検証できる。境界の保存だけではbodyをexport対象にできない。失敗したpopulationの幾何変更・完成topologyは確定しない。bytes/records/workの制限停止はrejected。既に確定した別populationの証拠は保持する。
 
 一つのnative cone apexに母線が集まる場合、UVのincoming/outgoing incidenceを分け、constant-point connectorをloopの`singular_transitions`へ保持できる。native vertex recordと両UV incidenceを照合し、connectorの全sampleが同じ頂点へliftすることを要求する。nativeにないphysical edgeは追加しない。Native CTC01で検証した。これは明示的collapsed line productionやnative UV payloadの解読とは別である。
 
@@ -96,7 +107,7 @@ class `28`のgeneral cylinderはorigin XYZ、6-bit zero-elision mask、X/Yの非
 
 ## 保存parameter relationとNURBS周辺UV program
 
-class `24/25`のscalar relationは`82`、二つのallocation operand、`0a/0b`とselectorで始まる。target rangeとsigned accuracy、selectorが選ぶsource range・affine係数または対応標本列、target site、必要なfit wordまで完全消費する。A-familyの長いclass `25`も同じ限定payload grammarで読む。width-coded、backward-distance、owned-child、selector-2、明示u8/u16のoperandを同一視せず、raw bytesも保持する。参照namespaceのcurrent bodyへの解決は未実装である。
+class `24/25`のscalar relationは`82`、二つのallocation operand、`0a/0b`とselectorで始まる。target rangeとsigned accuracy、selectorが選ぶsource range・affine係数または対応標本列、target site、必要なfit wordまで完全消費する。A-familyの長いclass `25`も同じ限定payload grammarで読む。width-coded、backward-distance、owned-child、selector-2、明示u8/u16のoperandを同一視せず、raw bytesも保持する。現在のbodyへの対応は、別途allocationと境界を照合できた範囲に限る。
 
 全scalar・range幅は有限、rangeは昇順、affine係数は非zeroで端点式が一致することを要求する。標本数は2–127、target列は昇順、source列は昇順か降順のどちらか。標本は各source/target domain内にある。signed accuracyの符号付きzero、別のfit word、selectorが表すsiteの有無を保持する。`image_at`はaffine/identity、または保存した標本対だけを評価し、sampled relationの内挿は行わない。
 
@@ -107,3 +118,36 @@ class `24/25`のscalar relationは`82`、二つのallocation operand、`0a/0b`�
 class `18` control `00/40/80`は対称性による上端省略を行わず、`t0,t1,originU,originV`を明示的に保存する。`00`には単位directionの二成分が続き、`40/80`はそれぞれV/U軸のlocusでsenseは未確定である。`08/48/88`は従来どおり負の`t0`から`[t0,-t0]`を読む。有限な幅・両端UV・完全消費を検査する。旧JSONがraw context内に新対応の3 controlを未解読のまま保持することは認めるが、保存済みlineのfieldとordinalを再検査する。
 
 `native_uv.parameter_map_contexts`は、既知のparameter mapに同一runで直後のB-family class `06`二frameを関連付ける。各payloadの`80+n`に続く`n`個のallocation referenceと非空tailを保持し、tailはopaqueである。三frameのsourceが完全に隣接すること、同じrun/streamに含まれること、元frameとすべてのfieldが一致することを検査する。値が`(a,b)`から`(1,a+1,b+1)`、`(2,a+2,b+2)`へ進む例は算術的な観測であり、端点・面・辺のidentityを与えない。
+
+<a id="fixed-width"></a>
+
+## 固定長の曲線・曲面と共有辺
+
+[cadmpegの固定長レコードの記述](https://github.com/cadmpeg/cadmpeg/blob/e57c11d6f655a60b37527f41ca452715e78e974c/docs/formats/catia.md#L793-L797)（[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)）を手掛かりに、以下の限定形式を検証した。クラス番号と制御バイトは16進、整数と倍精度浮動小数点数はリトルエンディアンで示す。参照は引き続き可変長である。
+
+| クラス | 読み取る内容と条件 |
+|---|---|
+| `20` | 支持面の参照に続く32ビットの次数5と節点数N、`04`、N個の節点、`01`、16ビットのNとゼロ。U、V、両者の一次微分、`01 00`、両者の二次微分の順に各N個を格納。末尾の使用区間と `fe ff` まで確認する。Nは2～4,096。JSONの `array_control=0` はこの形式を区別する値。 |
+| `34` | 各軸に32ビットの次数と異なる節点数、`04`、昇順の節点列、`01`。次数1・3・5に対する内点の多重度はそれぞれ1・1・3。端はクランプし、16ビットのゼロに続く制御点はVを先に進める。重みはすべて1。JSONでは `fixed_width=true` で識別する。 |
+| `34` の末尾 | 152バイト。1始まりの区間番号4個と区間内の相対値4個で両軸の範囲を復元する。全範囲と恒等変換、未使用の76バイトがすべてゼロであること、終端 `fe ff fe ff` を確認する。 |
+| `18` | 支持面の参照と16ビット制御値。0は原点と単位方向を持つ直線、1はU一定、2はV一定。区間を明示する。 |
+| `2e` | 単一の `34` への参照。別のラッパーを再帰的にたどらない。 |
+
+### 端点と方向
+
+フラグ `03` の固定長 `20` または `34` がある列で、`native_boundary_uv.revision=4` を検査する。辺 `5e` は頂点2個、曲線上の点 `06` 2個、終端バイトの順に格納する。両端点が同じ表現を参照し、頂点順がインデックス付き境界に一致する場合に扱う。点の座標ごとに相対値と32ビットの区間番号を読み取る。曲線ごとに節点列が異なるので、その曲線自身の該当区間を使う。
+
+- `fixed_trim.stored_parameters` の行は辺の頂点順、列は対応表の引数順。保存されていない値は `null` のままにする。`parameters` はその面上で評価する区間を表す。
+- `23` の対応は先頭 `0a` と選択値3のアフィン変換に限る。`25` は選択値3または5も扱う。標本形式では保存された組、または両方の列と宣言された範囲が丸め誤差内で合う端だけを使う。途中の補間則は未確定。
+- 単一の `24` が直線の全区間を繰り返す場合は `parameter_map` を省略する。`21` と `22` は第1引数の増減を確認してから走査方向に使う。`01` から方向を推定しない。
+- 面 `5f`、ループ `62`、辺とUV記録の参照、各使用箇所の方向、頂点のつながり、両端の3D評価点を照合する。完成時には、面ごとにすべてのループがインデックス付き境界と一致することを要求する。始点の巡回移動とループ全体の反転を許す。
+
+### 3D曲線と両面のUV曲線
+
+共有するNURBS境界では、両面の一定Uまたは一定Vの曲線を取り出し、次数、節点列、重み、区間と各制御点を照合する。対応する制御点の距離がすべて 10⁻⁹ mm 以下で、両側の境界点列が順に曲線上にある場合に採用する。同じ基底と正の重みを持つ境界が一意なら、節点座標をそのまま使える。
+
+解析面上の曲線から得た3D辺と、もう一方のNURBS面上の保存曲線を共通のパラメータで評価できる場合は `native_jet` を使う。対応は恒等変換、両曲線の節点列と使用範囲は一致し、解析面と座標変換は3D辺の定義と一致する必要がある。各節点区間の両端と内部7点で距離が 0.001 mm 以下であることを確認する。この標本検査は区間全体の誤差を保証しない。
+
+`2d` の回転面は、軸上に原点を持つ平面上の5次曲線を一周させる形式に限る。軸方向に単調で極が始点の1個だけであること、半回転の2面が同じ子午線2本を共有すること、外周の4円弧が同軸円筒の曲線と整合することを確認する。半回転ごとに有理2次の四分円2個と5次の母線をテンソル積にする。極でのUVのつながりは `singular_transitions` に置き、物理辺の本数を維持する。
+
+この形式で完成したグラフにも `boundaries` と元の参照情報を残す。`validate_topology` は保存バイトから参照と曲線を再構成し、公開された形状・区間・参照元との一致を確認する。原本の同一性の確認には入力ファイル自体の照合が必要になる。

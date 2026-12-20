@@ -1,6 +1,6 @@
 use catiakit_core::{
     ClosureExpectation, TopologyOptions, decode_brep_file, decode_brep_reader,
-    metadata::StorageRole,
+    metadata::{MetadataInfo, StorageRole},
 };
 use catiakit_core::{
     Diagnostic, DiagnosticCode, DocumentInfo, FeatureStatus, ParseLimits, ParseOptions,
@@ -220,6 +220,88 @@ fn write_json<T: Serialize>(output: &mut impl Write, outcome: &ParseOutcome<T>) 
     writeln!(output)
 }
 
+fn write_object_summary(output: &mut impl Write, metadata: &MetadataInfo) -> io::Result<()> {
+    if let Some(product) = &metadata.product {
+        writeln!(output, "part number: {:?}", product.part_number.value)?;
+        for (label, value) in [
+            ("revision", &product.revision),
+            ("nomenclature", &product.nomenclature),
+            ("description", &product.description_ref),
+            ("definition", &product.definition),
+            ("source", &product.source_value),
+        ] {
+            if let Some(text) = value {
+                writeln!(output, "{label}: {:?}", text.value)?;
+            }
+        }
+        for instance in &product.instances {
+            writeln!(
+                output,
+                "instance {}: {:?} (link {}, position candidates={}, other components={})",
+                instance.source.entity_id,
+                instance.instance_name.value,
+                instance
+                    .link_ordinal
+                    .map_or_else(|| "unresolved".to_owned(), |n| n.to_string()),
+                instance.position_candidates.len(),
+                instance.other_components.len()
+            )?;
+        }
+    }
+    if let Some(drawing) = &metadata.drawing {
+        writeln!(
+            output,
+            "drawing: sheets={}, views={}, tables={}, texts={}",
+            drawing.sheets.len(),
+            drawing.views.len(),
+            drawing.tables.len(),
+            drawing.texts.len()
+        )?;
+        for sheet in &drawing.sheets {
+            if let Some(alias) = &sheet.alias {
+                writeln!(
+                    output,
+                    "sheet {}: {:?}",
+                    sheet.source.entity_id, alias.value
+                )?;
+            }
+        }
+        for view in &drawing.views {
+            write!(
+                output,
+                "view {} (sheet {})",
+                view.source.entity_id, view.sheet_id
+            )?;
+            if let Some(name) = &view.name {
+                write!(output, " {:?}", name.value)?;
+            }
+            writeln!(output)?;
+        }
+        for text in &drawing.texts {
+            write!(
+                output,
+                "text {} (view {}",
+                text.source.entity_id, text.view_id
+            )?;
+            if let Some(table) = text.table_id {
+                write!(output, ", table {table}")?;
+            }
+            if let Some(callout) = &text.callout {
+                write!(output, ", callout {}", callout.entity_id)?;
+            }
+            write!(output, ")")?;
+            if let Some(name) = &text.alias {
+                write!(output, " {:?}", name.value)?;
+            }
+            match &text.text {
+                Some(value) => writeln!(output, ": {value:?}")?,
+                None => writeln!(output, ": <unsupported formatting>")?,
+            }
+        }
+    }
+    Ok(())
+}
+
 fn inspect(args: InspectArgs, output: &mut impl Write) -> io::Result<ExitCode> {
     let options = args.source.limits.options();
     let outcome = if args.source.input.as_os_str() == "-" {
@@ -301,6 +383,7 @@ fn inspect(args: InspectArgs, output: &mut impl Write) -> io::Result<ExitCode> {
                     .map(|s| s.name.as_str())
                     .collect();
                 writeln!(output, "property sets: {}", sets.join(", "))?;
+                write_object_summary(output, metadata)?;
                 writeln!(
                     output,
                     "links: {:?} ({} entries)",

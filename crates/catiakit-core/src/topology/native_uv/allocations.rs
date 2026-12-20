@@ -14,6 +14,7 @@ pub enum NativeBoundSupport {
     Analytic { carrier: String },
     Nurbs { carrier: String },
     Plane { plane: NativePlaneSupport },
+    Revolution { surface: Box<NativeRevolution> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,6 +57,8 @@ pub struct NativeBoundUvUse {
     pub uv_tag: u32,
     pub support_tag: u32,
     pub representation_tag: u32,
+    /// Empty for a single program with no correspondence to transfer.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub parameter_map: String,
     /// Zero selects the map's first operand/target range; one selects its
     /// second operand/source range. This is not a traversal orientation.
@@ -74,6 +77,8 @@ pub struct NativeBoundUvUse {
     pub orientation: Option<NativeUvUseOrientation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_trim: Option<NativeUvEdgeTrim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_trim: Option<NativeFixedTrim>,
     pub uv_source: StreamSpan,
     pub face_source: StreamSpan,
     pub loop_source: StreamSpan,
@@ -82,6 +87,15 @@ pub struct NativeBoundUvUse {
 
 impl NativeBoundUvUse {
     fn map_target_coordinates(&self) -> std::result::Result<[f64; 2], EvaluationError> {
+        if let Some(trim) = &self.fixed_trim {
+            let [a, z] = trim.map_parameters;
+            if self.map_operand != 0 || self.edge_trim.is_some() || self.parameter_map.is_empty() {
+                return Err(EvaluationError::UnresolvedGeometry);
+            }
+            return (a != z && (z - a).is_finite())
+                .then_some([a, z])
+                .ok_or(EvaluationError::InvalidGeometry);
+        }
         let trim = self
             .edge_trim
             .as_ref()
@@ -207,10 +221,17 @@ impl NativeBoundUvUse {
         let extend_program = matches!(
             self.geometry,
             NativeBoundUvGeometry::Line { .. } | NativeBoundUvGeometry::Circle { .. }
-        ) && self.edge_trim.as_ref().is_some_and(|trim| {
-            let [a, z] = trim.parameters;
-            a.is_finite() && z.is_finite() && a != z && self.parameter_range == [a.min(z), a.max(z)]
-        });
+        ) && self
+            .edge_trim
+            .as_ref()
+            .map(|trim| trim.parameters)
+            .or_else(|| self.fixed_trim.as_ref().map(|trim| trim.parameters))
+            .is_some_and(|[a, z]| {
+                a.is_finite()
+                    && z.is_finite()
+                    && a != z
+                    && self.parameter_range == [a.min(z), a.max(z)]
+            });
         self.evaluate_interval(t, native, self.parameter_range, extend_program)
     }
 
@@ -336,6 +357,7 @@ impl NativeBoundUvUse {
                 .ok_or(EvaluationError::UnresolvedGeometry)?
                 .geometry
                 .evaluate(uv),
+            NativeBoundSupport::Revolution { surface } => surface.lift(uv, native),
             NativeBoundSupport::Plane { plane } => SurfaceGeometry::Plane {
                 frame: plane.frame.clone(),
             }
@@ -347,7 +369,8 @@ impl NativeBoundUvUse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NativeBoundaryUv {
     /// 0 replays the original map-interval binding grammar; 1 also decodes
-    /// source curve-point coordinates and qualified plane frames.
+    /// source curve-point coordinates and qualified plane frames. Revision 2
+    /// adds map coordinates, 3 adds circles and 4 is the vertex-first layout.
     #[serde(default)]
     pub revision: u8,
     pub population_id: u32,
@@ -460,7 +483,7 @@ pub struct NativeBoundaryUvSummary {
     pub extended_line_uses: usize,
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut result = String::with_capacity(bytes.len().saturating_mul(2));
     for byte in bytes {
@@ -470,7 +493,7 @@ fn hex(bytes: &[u8]) -> String {
     result
 }
 
-fn matches_hex(bytes: &[u8], stored: &str) -> bool {
+pub(super) fn matches_hex(bytes: &[u8], stored: &str) -> bool {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     bytes.len().checked_mul(2) == Some(stored.len())
         && bytes
@@ -604,9 +627,9 @@ fn face_counted<'a>(
     payload: &'a [u8],
     tag: u32,
     fs: &BTreeMap<u32, Frame>,
-    extended: bool,
+    revision: u8,
 ) -> Option<(Vec<u32>, &'a [u8], bool)> {
-    if !extended {
+    if revision < 3 {
         let (r, t) = counted(payload, tag)?;
         return Some((r, t, false));
     }
@@ -635,7 +658,8 @@ fn face_counted<'a>(
                         && if i > 0 {
                             f.class == 0x62
                         } else {
-                            matches!(f.class, 0x27 | 0x28 | 0x29 | 0x2a | 0x2b | 0x34)
+                            matches!(f.class, 0x27..=0x2b | 0x34)
+                                || revision == 4 && matches!(f.class, 0x2d | 0x2e)
                         }
                 })
             })
@@ -684,8 +708,9 @@ fn loop_orientations(
     if n == 0
         || refs.len() != n * 2 + 1
         || tail.first().copied()? != u8::try_from(n).ok()?.checked_add(128)?
-        || !matches!(face_control, 3 | 5)
-        || !matches!(tail.get(1), Some(0x41 | 0x50))
+        || !matches!(face_control, 1 | 3 | 5 | 0xff)
+        || !(matches!(tail.get(1), Some(0x41 | 0x50))
+            || matches!(face_control, 1 | 0xff) && tail.get(1) == Some(&0xc1))
     {
         return None;
     }
@@ -696,13 +721,21 @@ fn loop_orientations(
     if tail.len() <= 2 + length || 3 * n % 8 != 0 && packed[length - 1] >> (3 * n % 8) != 0 {
         return None;
     }
+    if matches!(face_control, 1 | 0xff) {
+        // Fixed-width trailers are either a zero pair or a length-closed
+        // payload. The remaining bytes of the latter stay opaque.
+        let trailer = &tail[2 + length..];
+        if trailer != [0, 0] && !(trailer.len() == 75 && trailer.starts_with(&[3, 0])) {
+            return None;
+        }
+    }
     let mut result = Vec::with_capacity(n);
     for i in 0..n {
         let bit = 3 * i;
         let word =
             u16::from(packed[bit / 8]) | (u16::from(*packed.get(bit / 8 + 1).unwrap_or(&0)) << 8);
         let flags = ((word >> (bit % 8)) & 7) as u8;
-        let edge_forward = (flags & 1 != 0) ^ (face_control == 3);
+        let edge_forward = (flags & 1 != 0) ^ matches!(face_control, 3 | 0xff) ^ (tail[1] == 0xc1);
         let e = edges.get(&refs[2 * i + 1])?.1;
         result.push(NativeUvUseOrientation {
             control: tail[1],
@@ -722,7 +755,79 @@ fn loop_orientations(
         .then_some(result)
 }
 
-fn child(source: &StreamSpan, start: usize, end: usize) -> Option<StreamSpan> {
+/// Start at the lowest indexed edge, in its forward sense. Only simple
+/// cycles with a unique traversal on each edge are in this profile.
+fn cycle(mut path: Vec<(u32, bool)>) -> Option<Vec<(u32, bool)>> {
+    let (mut index, &(_, forward)) = path.iter().enumerate().min_by_key(|(_, e)| e.0)?;
+    if path.iter().map(|e| e.0).collect::<BTreeSet<_>>().len() != path.len() {
+        return None;
+    }
+    if !forward {
+        path.reverse();
+        for (_, direction) in &mut path {
+            *direction = !*direction;
+        }
+        index = path.len() - 1 - index;
+    }
+    path.rotate_left(index);
+    Some(path)
+}
+
+/// Partial evidence may omit uses. A completed fixed-width population
+/// requires both ordered source circuits and the indexed circuits in full.
+pub(in crate::topology) fn check_cycles(
+    boundary: &BoundaryPopulation,
+    binding: &NativeBoundaryUv,
+    b: &mut Budget<'_>,
+) -> Result<()> {
+    let invalid = || {
+        fail(
+            Code::TopologyOrientationConflict,
+            "native and indexed boundary cycles",
+        )
+    };
+    b.work((binding.uses.len() + boundary.loops.len()) as u64 * 64)?;
+    b.add(binding.uses.len() * 2 + boundary.loops.len())?;
+    let mut paths = BTreeMap::<_, Vec<_>>::new();
+    for u in &binding.uses {
+        let path = paths.entry((u.face_ordinal, u.loop_tag)).or_default();
+        if u.loop_slot as usize != path.len() || u.fixed_trim.is_none() {
+            return Err(invalid());
+        }
+        path.push((
+            u.edge_ordinal,
+            u.orientation.as_ref().ok_or_else(invalid)?.edge_forward,
+        ));
+    }
+    if paths.len() != boundary.loops.len() {
+        return Err(invalid());
+    }
+    let mut saved = BTreeSet::new();
+    for ((face, _), path) in paths {
+        if !saved.insert((face, cycle(path).ok_or_else(invalid)?)) {
+            return Err(invalid());
+        }
+    }
+    for w in &boundary.loops {
+        // A counted source loop has at most 63 edge/program pairs.
+        if w.occurrences.len() > 63 {
+            return Err(invalid());
+        }
+        let path = w
+            .occurrences
+            .iter()
+            .map(|o| Some((o.edge_ordinal, o.forward?)))
+            .collect::<Option<Vec<_>>>()
+            .and_then(cycle)
+            .ok_or_else(invalid)?;
+        if !saved.remove(&(w.face_ordinal, path)) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn child(source: &StreamSpan, start: usize, end: usize) -> Option<StreamSpan> {
     if start >= end || end as u64 > source.length {
         return None;
     }
@@ -755,6 +860,27 @@ struct AllocationInput<'a> {
     revision: u8,
 }
 
+pub(in crate::topology) fn lift_cost(native: &NativeUvModel) -> u64 {
+    let controls = native
+        .nurbs_carriers
+        .iter()
+        .map(|c| c.geometry.control_points.len())
+        .max()
+        .unwrap_or(0);
+    let knots = native
+        .pcurves
+        .iter()
+        .map(|c| c.jet.knots.len())
+        .max()
+        .unwrap_or(0);
+    (native.pcurves.len()
+        + native.carriers.len()
+        + native.nurbs_carriers.len()
+        + controls * 4
+        + knots * 32
+        + 1024) as u64
+}
+
 fn build(
     input: AllocationInput<'_>,
     g: &GeometryModel,
@@ -768,12 +894,31 @@ fn build(
         run,
         revision,
     } = input;
-    if revision > 3 {
+    if revision > 4 {
         return Ok(None);
     }
     let Some(fs) = registry(bytes, b)? else {
         return Ok(None);
     };
+    let jets: BTreeMap<_, _> = native
+        .pcurves
+        .iter()
+        .filter(|c| c.run == run)
+        .map(|c| (c.source.logical_offset, c))
+        .collect();
+    let maps: BTreeMap<_, _> = native
+        .parameter_maps
+        .iter()
+        .filter(|m| m.run == run)
+        .map(|m| (m.source.logical_offset, m))
+        .collect();
+    let fixed = (revision == 4).then_some(fixed::Factory {
+        bytes,
+        frames: &fs,
+        source,
+        jets: &jets,
+        maps: &maps,
+    });
     let faces: BTreeMap<_, _> = g
         .surfaces
         .iter()
@@ -795,6 +940,17 @@ fn build(
     let Some(vertices) = vertices else {
         return Ok(None);
     };
+    let positions: BTreeMap<_, _> = vertices
+        .iter()
+        .copied()
+        .zip(
+            boundary
+                .vertex_points
+                .iter()
+                .map(|id| points[id.as_str()].position),
+        )
+        .collect();
+    let charge = lift_cost(native);
     let face_ordinals: BTreeSet<_> = boundary.loops.iter().map(|l| l.face_ordinal).collect();
     if faces.keys().copied().collect::<BTreeSet<_>>() != face_ordinals
         || faces.len()
@@ -844,7 +1000,10 @@ fn build(
         let Some(f) = fs.get(&tag).filter(|f| f.class == 0x5e) else {
             return Ok(None);
         };
-        let Some(refs) = edge(&bytes[f.payload..f.end], tag) else {
+        let Some(refs) = (match &fixed {
+            Some(factory) => factory.edge(tag),
+            None => edge(&bytes[f.payload..f.end], tag),
+        }) else {
             return Ok(None);
         };
         let Some(a) = vertices.get(e.vertices[0] as usize) else {
@@ -853,7 +1012,9 @@ fn build(
         let Some(z) = vertices.get(e.vertices[1] as usize) else {
             return Ok(None);
         };
-        if !((refs[1] == *a && refs[2] == *z) || (refs[1] == *z && refs[2] == *a)) {
+        if !((refs[1] == *a && refs[2] == *z)
+            || (fixed.is_none() && refs[1] == *z && refs[2] == *a))
+        {
             return Ok(None);
         }
         edge_refs.insert(tag, (e.native_ordinal, refs));
@@ -883,18 +1044,6 @@ fn build(
         .filter(|c| c.run == run)
         .map(|c| (c.source.logical_offset, c))
         .collect();
-    let jets: BTreeMap<_, _> = native
-        .pcurves
-        .iter()
-        .filter(|c| c.run == run)
-        .map(|c| (c.source.logical_offset, c))
-        .collect();
-    let maps: BTreeMap<_, _> = native
-        .parameter_maps
-        .iter()
-        .filter(|m| m.run == run)
-        .map(|m| (m.source.logical_offset, m))
-        .collect();
     let trim_decoder = edge_trims::Decoder {
         bytes,
         fs: &fs,
@@ -911,16 +1060,24 @@ fn build(
         let face_tag = surface.native_carrier_tag;
         let face = &fs[&face_tag];
         let Some((refs, tail, _forward_children)) =
-            face_counted(&bytes[face.payload..face.end], face_tag, &fs, revision >= 3)
+            face_counted(&bytes[face.payload..face.end], face_tag, &fs, revision)
         else {
             continue;
         };
         b.add(refs.len())?;
-        if refs.len() < 2 || !matches!(tail, [3] | [5]) {
+        let valid_tail = if fixed.is_some() {
+            matches!(tail, [1, 0] | [0xff, 0xff])
+        } else {
+            matches!(tail, [3] | [5])
+        };
+        if refs.len() < 2 || !valid_tail || fixed.is_some() && face.flag != 3 {
             continue;
         }
         let support_tag = refs[0];
-        let Some(sf) = fs.get(&support_tag) else {
+        let Some(sf) = (match &fixed {
+            Some(factory) => factory.surface(support_tag),
+            None => fs.get(&support_tag),
+        }) else {
             continue;
         };
         let address = source.logical_offset + sf.start as u64;
@@ -961,7 +1118,28 @@ fn build(
             let mut verified = record.and_then(|(support, stored)| {
                 matches_hex(&bytes[sf.start..sf.end], stored).then_some(support)
             });
-            if verified.is_none() && revision >= 1 {
+            if let Some(factory) = &fixed
+                && sf.class == 0x2d
+            {
+                b.work(charge.saturating_mul(4))?;
+                verified =
+                    factory
+                        .revolution(support_tag)
+                        .map(|surface| NativeBoundSupport::Revolution {
+                            surface: Box::new(surface),
+                        });
+            } else if fixed.is_some() && sf.class == 0x27 && sf.flag == 3 {
+                verified = fixed::plane(&bytes[sf.payload..sf.end]).and_then(|(control, frame)| {
+                    Some(NativeBoundSupport::Plane {
+                        plane: NativePlaneSupport {
+                            control,
+                            frame,
+                            source: child(source, sf.start, sf.end)?,
+                            raw_frame_hex: hex(&bytes[sf.start..sf.end]),
+                        },
+                    })
+                });
+            } else if verified.is_none() && revision >= 1 {
                 verified = edge_trims::plane(bytes, sf, source)
                     .map(|plane| NativeBoundSupport::Plane { plane });
             }
@@ -974,7 +1152,10 @@ fn build(
         let mut observed = BTreeMap::<u32, usize>::new();
         let mut valid = true;
         for loop_tag in &refs[1..] {
-            let Some(lf) = fs.get(loop_tag).filter(|f| f.class == 0x62) else {
+            let Some(lf) = fs
+                .get(loop_tag)
+                .filter(|f| f.class == 0x62 && (fixed.is_none() || f.flag == 3))
+            else {
                 valid = false;
                 break;
             };
@@ -1018,6 +1199,9 @@ fn build(
         }
         for (loop_tag, loop_slot, uv_tag, edge_tag, orientation) in pairs {
             let uv = &fs[&uv_tag];
+            if fixed.is_some() && uv.flag != 3 {
+                continue;
+            }
             b.work(((uv.end - uv.start) * 2 + source.file_ranges.len() * 4 + 32) as u64)?;
             let mut c = Cursor::new(&bytes[uv.payload..uv.end]);
             if resolved_qualified(&mut c, uv_tag, revision >= 3, |v| v == support_tag)
@@ -1026,7 +1210,12 @@ fn build(
                 continue;
             }
             let (geometry, program_range) = if uv.class == 0x18 {
-                let Some(fields) = parameter_lines::parse(&bytes[uv.payload..uv.end]) else {
+                let parse = if fixed.is_some() {
+                    fixed::line
+                } else {
+                    parameter_lines::parse
+                };
+                let Some(fields) = parse(&bytes[uv.payload..uv.end]) else {
                     continue;
                 };
                 let range = fields.geometry.range();
@@ -1056,136 +1245,152 @@ fn build(
             let representation_tag = edge_refs[&edge_tag].1[0];
             let Some(mf) = fs
                 .get(&representation_tag)
-                .filter(|f| [0x24, 0x25].contains(&f.class))
+                .filter(|f| matches!(f.class, 0x24 | 0x25) || fixed.is_some() && f.class == 0x23)
             else {
                 continue;
             };
             b.work(((mf.end - mf.start) * 2) as u64)?;
-            let Some(map) = maps.get(&(source.logical_offset + mf.start as u64)) else {
-                continue;
-            };
-            if !matches_hex(&bytes[mf.start..mf.end], &map.raw_frame_hex) {
-                continue;
-            }
-            let mut operands = Cursor::new(&bytes[mf.payload..mf.end]);
-            if operands.byte() != Some(0x82) {
-                continue;
-            }
-            let mut operand = || {
-                let at = operands.p;
-                if let Some(v) =
-                    resolved_qualified(&mut operands, representation_tag, revision >= 3, |v| {
-                        v == uv_tag
-                    })
-                {
-                    return Some(v);
-                }
-                operands.p = at;
-                resolved_qualified(&mut operands, representation_tag, revision >= 3, |v| {
-                    fs.get(&v)
-                        .is_some_and(|f| f.flag == 3 && matches!(f.class, 0x18 | 0x19 | 0x20))
-                })
-            };
-            let refs = [operand(), operand()];
-            let map_operand = if refs[0] == Some(uv_tag) && refs[1] != Some(uv_tag) {
-                0
-            } else if refs[1] == Some(uv_tag) && refs[0] != Some(uv_tag) {
-                1
+            let (parameter_map, map_operand, edge_trim, fixed_trim, range) = if let Some(factory) =
+                &fixed
+            {
+                let Some(o) = &orientation else { continue };
+                let Some(selected) = factory.select(edge_tag, representation_tag, uv_tag, o) else {
+                    continue;
+                };
+                b.add(3)?;
+                (
+                    selected.map,
+                    selected.operand,
+                    None,
+                    Some(selected.trim),
+                    selected.range,
+                )
             } else {
-                continue;
-            };
-            let mut edge_trim = if revision >= 1 {
-                if let (Some(a), Some(z), Some(o)) = (refs[0], refs[1], orientation.as_ref()) {
-                    if let std::collections::btree_map::Entry::Vacant(entry) =
-                        trim_cache.entry(edge_tag)
+                let Some(map) = maps.get(&(source.logical_offset + mf.start as u64)) else {
+                    continue;
+                };
+                if !matches_hex(&bytes[mf.start..mf.end], &map.raw_frame_hex) {
+                    continue;
+                }
+                let mut operands = Cursor::new(&bytes[mf.payload..mf.end]);
+                if operands.byte() != Some(0x82) {
+                    continue;
+                }
+                let mut operand = || {
+                    let at = operands.p;
+                    if let Some(v) =
+                        resolved_qualified(&mut operands, representation_tag, revision >= 3, |v| {
+                            v == uv_tag
+                        })
                     {
-                        // Each endpoint and program payload is parsed at most
-                        // once per current edge, independently of face order.
-                        let decoded = trim_decoder.decode(
-                            edge_tag,
-                            edge_refs[&edge_tag].1,
-                            [a, z],
-                            &map.fields,
-                            b,
-                        )?;
-                        if let Some(points) = &decoded {
-                            b.add(
-                                2 + points.iter().filter(|p| p.map_coordinate.is_some()).count(),
-                            )?;
-                            b.work(points.iter().map(|p| p.source.length * 4).sum())?;
-                        }
-                        entry.insert(decoded);
+                        return Some(v);
                     }
-                    trim_cache[&edge_tag].as_ref().and_then(|points| {
-                        edge_trims::bind(
-                            points,
-                            uv_tag,
-                            [edge_refs[&edge_tag].1[1], edge_refs[&edge_tag].1[2]],
-                            o,
-                        )
+                    operands.p = at;
+                    resolved_qualified(&mut operands, representation_tag, revision >= 3, |v| {
+                        fs.get(&v)
+                            .is_some_and(|f| f.flag == 3 && matches!(f.class, 0x18 | 0x19 | 0x20))
                     })
+                };
+                let refs = [operand(), operand()];
+                let map_operand = if refs[0] == Some(uv_tag) && refs[1] != Some(uv_tag) {
+                    0
+                } else if refs[1] == Some(uv_tag) && refs[0] != Some(uv_tag) {
+                    1
+                } else {
+                    continue;
+                };
+                let mut edge_trim = if revision >= 1 {
+                    if let (Some(a), Some(z), Some(o)) = (refs[0], refs[1], orientation.as_ref()) {
+                        if let std::collections::btree_map::Entry::Vacant(entry) =
+                            trim_cache.entry(edge_tag)
+                        {
+                            // Each endpoint and program payload is parsed at most
+                            // once per current edge, independently of face order.
+                            let decoded = trim_decoder.decode(
+                                edge_tag,
+                                edge_refs[&edge_tag].1,
+                                [a, z],
+                                &map.fields,
+                                b,
+                            )?;
+                            if let Some(points) = &decoded {
+                                b.add(
+                                    2 + points
+                                        .iter()
+                                        .filter(|p| p.map_coordinate.is_some())
+                                        .count(),
+                                )?;
+                                b.work(points.iter().map(|p| p.source.length * 4).sum())?;
+                            }
+                            entry.insert(decoded);
+                        }
+                        trim_cache[&edge_tag].as_ref().and_then(|points| {
+                            edge_trims::bind(
+                                points,
+                                uv_tag,
+                                [edge_refs[&edge_tag].1[1], edge_refs[&edge_tag].1[2]],
+                                o,
+                            )
+                        })
+                    } else {
+                        None
+                    }
                 } else {
                     None
+                };
+                if let Some(trim) = &edge_trim {
+                    let rounding = 64.
+                        * f64::EPSILON
+                        * program_range
+                            .into_iter()
+                            .chain(trim.parameters)
+                            .map(f64::abs)
+                            .fold(1., f64::max);
+                    if matches!(geometry, NativeBoundUvGeometry::Jet { .. })
+                        && trim.parameters.iter().any(|p| {
+                            *p < program_range[0] - rounding || *p > program_range[1] + rounding
+                        })
+                    {
+                        edge_trim = None;
+                    }
                 }
-            } else {
-                None
-            };
-            if let Some(trim) = &edge_trim {
-                let rounding = 64.
-                    * f64::EPSILON
-                    * program_range
-                        .into_iter()
-                        .chain(trim.parameters)
-                        .map(f64::abs)
-                        .fold(1., f64::max);
-                if matches!(geometry, NativeBoundUvGeometry::Jet { .. })
-                    && trim.parameters.iter().any(|p| {
-                        *p < program_range[0] - rounding || *p > program_range[1] + rounding
-                    })
-                {
-                    edge_trim = None;
+                let map_range = if map_operand == 0 {
+                    Some(map.fields.target_range)
+                } else {
+                    match &map.fields.relation {
+                        NativeParameterRelation::Identity { source_range }
+                        | NativeParameterRelation::Affine { source_range, .. }
+                        | NativeParameterRelation::Sampled { source_range, .. } => {
+                            Some(*source_range)
+                        }
+                        NativeParameterRelation::Unspecified => None,
+                    }
+                };
+                if let (Some(trim), Some(range)) = (&edge_trim, map_range) {
+                    let rounding = 64.
+                        * f64::EPSILON
+                        * range
+                            .into_iter()
+                            .chain(trim.parameters)
+                            .map(f64::abs)
+                            .fold(1., f64::max);
+                    if trim
+                        .parameters
+                        .iter()
+                        .any(|p| *p < range[0] - rounding || *p > range[1] + rounding)
+                    {
+                        edge_trim = None;
+                    }
                 }
-            }
-            let map_range = if map_operand == 0 {
-                Some(map.fields.target_range)
-            } else {
-                match &map.fields.relation {
-                    NativeParameterRelation::Identity { source_range }
-                    | NativeParameterRelation::Affine { source_range, .. }
-                    | NativeParameterRelation::Sampled { source_range, .. } => Some(*source_range),
-                    NativeParameterRelation::Unspecified => None,
-                }
-            };
-            if let (Some(trim), Some(range)) = (&edge_trim, map_range) {
-                let rounding = 64.
-                    * f64::EPSILON
-                    * range
-                        .into_iter()
-                        .chain(trim.parameters)
-                        .map(f64::abs)
-                        .fold(1., f64::max);
-                if trim
-                    .parameters
-                    .iter()
-                    .any(|p| *p < range[0] - rounding || *p > range[1] + rounding)
-                {
-                    edge_trim = None;
-                }
-            }
-            let range = if let Some(trim) = &edge_trim {
-                [
-                    trim.parameters[0].min(trim.parameters[1]),
-                    trim.parameters[0].max(trim.parameters[1]),
-                ]
-            } else if map_operand == 0 {
-                map.fields.target_range
-            } else {
-                match &map.fields.relation {
-                    NativeParameterRelation::Identity { source_range }
-                    | NativeParameterRelation::Affine { source_range, .. }
-                    | NativeParameterRelation::Sampled { source_range, .. } => *source_range,
-                    NativeParameterRelation::Unspecified => continue,
-                }
+                let range = if let Some(trim) = &edge_trim {
+                    let [a, z] = trim.parameters;
+                    [a.min(z), a.max(z)]
+                } else if let Some(range) = map_range {
+                    range
+                } else {
+                    continue;
+                };
+                (map.id.clone(), map_operand, edge_trim, None, range)
             };
             let rounding = 64.
                 * f64::EPSILON
@@ -1196,12 +1401,13 @@ fn build(
                     .fold(1., f64::max);
             if matches!(geometry, NativeBoundUvGeometry::Circle { .. })
                 && edge_trim.is_none()
+                && fixed_trim.is_none()
                 && (range[0] < program_range[0] || range[1] > program_range[1])
             {
                 continue;
             }
             if (range[0] < program_range[0] - rounding || range[1] > program_range[1] + rounding)
-                && !(edge_trim.is_some()
+                && !((edge_trim.is_some() || fixed_trim.is_some())
                     && matches!(
                         geometry,
                         NativeBoundUvGeometry::Line { .. } | NativeBoundUvGeometry::Circle { .. }
@@ -1229,7 +1435,7 @@ fn build(
             if chart_cache.contains_key(&support_tag) {
                 b.add(1)?;
             }
-            uses.push(NativeBoundUvUse {
+            let usage = NativeBoundUvUse {
                 face_ordinal: *ordinal,
                 edge_ordinal: edge_refs[&edge_tag].0,
                 face_tag,
@@ -1239,7 +1445,7 @@ fn build(
                 uv_tag,
                 support_tag,
                 representation_tag,
-                parameter_map: map.id.clone(),
+                parameter_map,
                 map_operand,
                 support: support.clone(),
                 support_chart: chart_cache.get(&support_tag).cloned(),
@@ -1248,11 +1454,26 @@ fn build(
                 program_range,
                 orientation,
                 edge_trim,
+                fixed_trim,
                 uv_source,
                 face_source,
                 loop_source,
                 edge_source,
-            });
+            };
+            if let Some(o) = usage.orientation.as_ref().filter(|_| fixed.is_some()) {
+                b.work(2 * charge)?;
+                let endpoint = |tag, t| {
+                    positions.get(&tag).is_some_and(|p| {
+                        usage.lift(t, native).is_ok_and(|q| distance(q, *p) <= 1e-3)
+                    })
+                };
+                if !endpoint(o.start_vertex_tag, range[usize::from(!o.uv_forward)])
+                    || !endpoint(o.end_vertex_tag, range[usize::from(o.uv_forward)])
+                {
+                    continue;
+                }
+            }
+            uses.push(usage);
         }
     }
     if uses.is_empty() {
@@ -1327,19 +1548,23 @@ pub(in crate::topology) fn recover_boundary(
         if bytes.len() as u64 != record.source.length {
             continue;
         }
-        if let Some(binding) = build(
-            AllocationInput {
-                bytes: &bytes,
-                source: &record.source,
-                run: run as u32,
-                revision: 3,
-            },
-            geometry,
-            boundary,
-            native,
-            b,
-        )? {
-            candidates.push(binding);
+        let has_fixed = native.has_fixed_records(Some(run as u32));
+        for revision in 3..=if has_fixed { 4 } else { 3 } {
+            if let Some(binding) = build(
+                AllocationInput {
+                    bytes: &bytes,
+                    source: &record.source,
+                    run: run as u32,
+                    revision,
+                },
+                geometry,
+                boundary,
+                native,
+                b,
+            )? {
+                candidates.push(binding);
+                break;
+            }
         }
     }
     // An independent factory with colliding IDs must not select a result.
@@ -1405,7 +1630,7 @@ pub(in crate::topology) fn validate(
     // Earlier serialized bindings did not claim loop sense. Their original
     // source/geometry replay remains valid without upgrading that claim.
     for (actual, replayed) in binding.uses.iter().zip(&mut expected.uses) {
-        if actual.orientation.is_none() {
+        if binding.revision < 4 && actual.orientation.is_none() {
             replayed.orientation = None;
         }
     }
@@ -1419,6 +1644,7 @@ pub(in crate::topology) fn validate(
     let mut circles = 0;
     let mut sites = 0;
     let mut lifts = 0;
+    let charge = lift_cost(native);
     for u in &binding.uses {
         if matches!(u.geometry, NativeBoundUvGeometry::Line { .. }) {
             lines += 1;
@@ -1427,26 +1653,7 @@ pub(in crate::topology) fn validate(
             circles += 1;
         }
         for i in 0..=8 {
-            let controls = native
-                .nurbs_carriers
-                .iter()
-                .map(|c| c.geometry.control_points.len())
-                .max()
-                .unwrap_or(0);
-            let knots = native
-                .pcurves
-                .iter()
-                .map(|c| c.jet.knots.len())
-                .max()
-                .unwrap_or(0);
-            b.work(
-                (native.pcurves.len()
-                    + native.carriers.len()
-                    + native.nurbs_carriers.len()
-                    + controls * 4
-                    + knots * 32
-                    + 1024) as u64,
-            )?;
+            b.work(charge)?;
             let t = if i == 8 {
                 u.parameter_range[1]
             } else {
@@ -1500,7 +1707,7 @@ pub(in crate::topology) fn validate(
         endpoint_trimmed_uses: binding
             .uses
             .iter()
-            .filter(|u| u.edge_trim.is_some())
+            .filter(|u| u.edge_trim.is_some() || u.fixed_trim.is_some())
             .count(),
         plane_uses: binding
             .uses
@@ -1517,4 +1724,19 @@ pub(in crate::topology) fn validate(
             })
             .count(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ordered_cycles_allow_only_rotation_or_a_complete_reversal() {
+        let expected = cycle(vec![(3, false), (7, true), (2, true)]);
+        assert_eq!(expected, cycle(vec![(7, true), (2, true), (3, false)]));
+        assert_eq!(expected, cycle(vec![(7, false), (3, true), (2, false)]));
+        assert_ne!(expected, cycle(vec![(3, false), (7, false), (2, true)]));
+        assert_ne!(expected, cycle(vec![(3, false), (2, true), (7, true)]));
+        assert_eq!(cycle(vec![(2, false), (2, true)]), None);
+        assert_eq!(cycle(vec![]), None);
+    }
 }

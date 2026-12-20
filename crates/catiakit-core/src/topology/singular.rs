@@ -39,7 +39,9 @@ pub(super) fn connector(
     if !rolling
         && (!matches!(
             surface,
-            SurfaceGeometry::Cone { .. } | SurfaceGeometry::Sphere { .. }
+            SurfaceGeometry::Cone { .. }
+                | SurfaceGeometry::Sphere { .. }
+                | SurfaceGeometry::Nurbs { .. }
         ) || !charts::singular(surface, point)
             || (a[0] - c[0]).abs() < 1e-8
             || (a[1] - c[1]).abs() > 1e-8)
@@ -50,10 +52,10 @@ pub(super) fn connector(
         ));
     }
     for j in 0..=8 {
-        b.work(if let SurfaceGeometry::RollingBall { surface } = surface {
-            surface.knots.len() as u64 * 64
-        } else {
-            1
+        b.work(match surface {
+            SurfaceGeometry::RollingBall { surface } => surface.knots.len() as u64 * 64,
+            SurfaceGeometry::Nurbs { surface } => surface.control_points.len() as u64 * 4,
+            _ => 1,
         })?;
         let q = j as f64 / 8.;
         let uv = [a[0] + q * (c[0] - a[0]), a[1] + q * (c[1] - a[1])];

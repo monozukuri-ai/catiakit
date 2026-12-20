@@ -9,6 +9,7 @@ pub struct ParseLimits {
     /// Maximum length of one borrowed binary read or subreader.
     pub max_read_bytes: u64,
     pub max_directory_bytes: u64,
+    /// Total declarations, including storage lists and empty entries.
     pub max_streams: u64,
     pub max_extents: u64,
     pub max_stream_bytes: u64,
@@ -20,6 +21,7 @@ pub struct ParseLimits {
     pub max_name_bytes: u64,
     /// Total bytes reconstructed for metadata inspection, including aliases.
     pub max_metadata_bytes: u64,
+    /// Includes dictionary entries and matched entity/graph pairs.
     pub max_metadata_records: u64,
     pub max_metadata_steps: u64,
     pub max_property_bytes: u64,
@@ -47,7 +49,9 @@ impl Default for ParseLimits {
             max_scan_steps: 8_000_000,
             max_name_bytes: 4096,
             max_metadata_bytes: 8 * 1024 * 1024,
-            max_metadata_records: 4096,
+            // A drawing can contain over 3,700 object pairs plus 760
+            // dictionary entries, in addition to ordinary metadata.
+            max_metadata_records: 8192,
             max_metadata_steps: 16_000_000,
             max_property_bytes: 64 * 1024,
             max_preview_bytes: 4 * 1024 * 1024,

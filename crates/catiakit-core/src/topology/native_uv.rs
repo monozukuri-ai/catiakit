@@ -4,8 +4,10 @@ use super::*;
 pub(super) mod allocations;
 mod curve_images;
 mod edge_traversal;
+mod fixed;
 pub use curve_images::NativeNurbsCurveImage;
 pub use edge_traversal::NativeEdgeMapTraversal;
+pub use fixed::{NativeFixedTrim, NativeRevolution};
 mod paired_edges;
 mod parameter_circles;
 mod parameter_lines;
@@ -51,6 +53,19 @@ pub struct NativeUvModel {
     pub carriers: Vec<NativeCarrier>,
     pub nurbs_carriers: Vec<NativeNurbsCarrier>,
     pub jet_pairs: Vec<NativeJetPair>,
+}
+
+impl NativeUvModel {
+    /// A tensor-only run can bind entirely through parameter lines.
+    pub(super) fn has_fixed_records(&self, run: Option<u32>) -> bool {
+        self.pcurves
+            .iter()
+            .any(|p| p.array_control == 0 && run.is_none_or(|r| p.run == r))
+            || self
+                .nurbs_carriers
+                .iter()
+                .any(|s| s.fixed_width && run.is_none_or(|r| s.run == r))
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NativeRuledCarrier {
@@ -126,6 +141,9 @@ pub struct NativeCarrier {
 pub struct NativeNurbsCarrier {
     pub id: String,
     pub run: u32,
+    /// Both knot axes and the parameter block use the fixed-width layout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed_width: bool,
     pub geometry: NurbsSurface,
     /// Serialized span-local scalars; these are not global knot coordinates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -179,6 +197,12 @@ impl<'a> Cursor<'a> {
     }
     fn byte(&mut self) -> Option<u8> {
         Some(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
     }
     fn compact(&mut self) -> Option<u32> {
         let x = self.byte()?;
@@ -267,38 +291,61 @@ fn frame(bytes: &[u8], p: usize) -> Option<Frame> {
 fn jet(bytes: &[u8]) -> Option<(u32, u32, u8, UvJet)> {
     let mut c = Cursor::new(bytes);
     let support = c.compact()?;
-    if c.compact()? != 5 {
-        return None;
-    }
-    let n = c.compact()? as usize;
+    // The fixed-width degree is 05 00 00 00. A compact degree-five
+    // production starts with 15 or an explicit width, never 05.
+    let fixed = *bytes.get(c.p)? == 5;
+    let (n, extrapolation) = if fixed {
+        if support == 0 || c.u32()? != 5 {
+            return None;
+        }
+        let n = c.u32()? as usize;
+        if !(2..=4096).contains(&n) || c.byte()? != 4 || bytes.len() - c.p != n * 56 + 25 {
+            return None;
+        }
+        (n, 0)
+    } else {
+        if c.compact()? != 5 {
+            return None;
+        }
+        let n = c.compact()? as usize;
+        let extra = match c.byte()? {
+            12 => 0,
+            8 => {
+                let x = c.byte()?;
+                if x % 4 != 1 {
+                    return None;
+                }
+                u32::from(x / 4)
+            }
+            _ => return None,
+        };
+        (n, extra)
+    };
     if !(2..=8192).contains(&n) || n > bytes.len() / 56 {
         return None;
     }
-    let extrapolation = match c.byte()? {
-        12 => 0,
-        8 => {
-            let x = c.byte()?;
-            if x % 4 != 1 {
-                return None;
-            }
-            u32::from(x / 4)
-        }
-        _ => return None,
-    };
     let mut knots = Vec::with_capacity(n);
     for _ in 0..n {
         knots.push(c.number()?);
     }
-    if c.compact()? as usize != n {
-        return None;
-    }
-    let control = c.byte()?;
-    if control % 4 != 1 {
-        return None;
-    }
+    let control = if fixed {
+        if c.byte()? != 1 || usize::from(c.u16()?) != n || c.u16()? != 0 {
+            return None;
+        }
+        0
+    } else {
+        if c.compact()? as usize != n {
+            return None;
+        }
+        let control = c.byte()?;
+        if control % 4 != 1 {
+            return None;
+        }
+        control
+    };
     let mut lanes = Vec::with_capacity(6);
     for j in 0..6 {
-        if j == 4 && c.byte()? != 5 {
+        if j == 4 && if fixed { c.u16()? != 1 } else { c.byte()? != 5 } {
             return None;
         }
         let mut a = Vec::with_capacity(n);
@@ -308,7 +355,11 @@ fn jet(bytes: &[u8]) -> Option<(u32, u32, u8, UvJet)> {
         lanes.push(a);
     }
     let parameter_range = [c.number()?, c.number()?];
-    if !matches!(bytes.get(c.p..), Some([7]) | Some([7, 0])) {
+    if fixed {
+        if c.take(2)? != [0xfe, 0xff] || !c.done() {
+            return None;
+        }
+    } else if !matches!(bytes.get(c.p..), Some([7]) | Some([7, 0])) {
         return None;
     }
     let pair = |i: usize| (0..n).map(|j| [lanes[i][j], lanes[i + 1][j]]).collect();
@@ -633,27 +684,35 @@ fn ruled(bytes: &[u8]) -> Option<crate::geometry::RuledJet> {
     };
     (c.done() && geometry.is_valid()).then_some(geometry)
 }
-type NurbsDecoded = (
-    NurbsSurface,
-    [f64; 4],
-    [[f64; 2]; 2],
-    [u32; 4],
-    Option<[f64; 4]>,
-);
+struct NurbsDecoded {
+    fixed_width: bool,
+    geometry: NurbsSurface,
+    current_limits: [f64; 4],
+    parameter_map: [[f64; 2]; 2],
+    limit_span_indices: [u32; 4],
+    knot_limits: Option<[f64; 4]>,
+}
 fn nurbs(bytes: &[u8]) -> Option<NurbsDecoded> {
     let mut c = Cursor::new(bytes);
+    // A zero second byte cannot start a compact knot count. Keep the two
+    // axes, pole mode and terminal parameter block in the same encoding.
+    let fixed = bytes.get(1..4)? == [0, 0, 0];
     let mut degrees = [0; 2];
     let mut counts = [0; 2];
     let mut knots = [Vec::new(), Vec::new()];
     for d in 0..2 {
-        let degree = c.compact()? as usize;
-        let n = c.compact()? as usize;
+        let (degree, n) = if fixed {
+            (c.u32()? as usize, c.u32()? as usize)
+        } else {
+            (c.compact()? as usize, c.compact()? as usize)
+        };
         if ![1, 3, 5].contains(&degree) || !(2..=8192).contains(&n) || n > bytes.len() / 8 {
             return None;
         }
         match c.byte()? {
-            12 => {}
-            8 => {
+            4 if fixed => {}
+            12 if !fixed => {}
+            8 if !fixed => {
                 if c.byte()? % 4 != 1 {
                     return None;
                 }
@@ -664,7 +723,7 @@ fn nurbs(bytes: &[u8]) -> Option<NurbsDecoded> {
         for _ in 0..n {
             distinct.push(c.number()?);
         }
-        if !distinct.windows(2).all(|w| w[0] < w[1]) {
+        if !distinct.windows(2).all(|w| w[0] < w[1]) || fixed && c.byte()? != 1 {
             return None;
         }
         for (i, k) in distinct.into_iter().enumerate() {
@@ -684,10 +743,18 @@ fn nurbs(bytes: &[u8]) -> Option<NurbsDecoded> {
     if n == 0 || n > 65536 || n > bytes.len().saturating_sub(c.p) / 24 {
         return None;
     }
-    let mode = c.byte()?;
-    if ![1, 5].contains(&mode) {
-        return None;
-    }
+    let mode = if fixed {
+        if c.u16()? != 0 || bytes.len() - c.p != n * 24 + 152 {
+            return None;
+        }
+        1
+    } else {
+        let mode = c.byte()?;
+        if ![1, 5].contains(&mode) {
+            return None;
+        }
+        mode
+    };
     let mut control_points = Vec::with_capacity(n);
     for _ in 0..n {
         control_points.push(c.vector()?);
@@ -722,8 +789,45 @@ fn nurbs(bytes: &[u8]) -> Option<NurbsDecoded> {
             }
         }
     }
-    let tail_start = c.p;
-    let remaining = bytes.len() - tail_start;
+    let (limits, map, spans) = nurbs_tail(&mut c, fixed)?;
+    let geometry = NurbsSurface {
+        degrees,
+        knots,
+        control_counts: counts,
+        control_points,
+        weights,
+    };
+    if !geometry.is_valid() {
+        return None;
+    }
+    let knot_limits = knot_limits(&geometry, spans, limits, fixed);
+    if fixed && knot_limits.is_none() {
+        return None;
+    }
+    Some(NurbsDecoded {
+        fixed_width: fixed,
+        geometry,
+        current_limits: limits,
+        parameter_map: map,
+        limit_span_indices: spans,
+        knot_limits,
+    })
+}
+type NurbsTail = ([f64; 4], [[f64; 2]; 2], [u32; 4]);
+fn nurbs_tail(c: &mut Cursor<'_>, fixed: bool) -> Option<NurbsTail> {
+    let remaining = c.bytes.len() - c.p;
+    if fixed {
+        let spans = [c.u16()?, c.u16()?, c.u16()?, c.u16()?].map(u32::from);
+        let limits = [c.number()?, c.number()?, c.number()?, c.number()?];
+        let map = [[c.number()?, c.number()?], [c.number()?, c.number()?]];
+        return (spans[0] == 1
+            && spans[2] == 1
+            && map == [[1., 0.], [1., 0.]]
+            && c.take(76)? == [0; 76]
+            && c.take(4)? == [0xfe, 0xff, 0xfe, 0xff]
+            && c.done())
+        .then_some((limits, map, spans));
+    }
     if ![133, 141, 142].contains(&remaining) {
         return None;
     }
@@ -759,35 +863,41 @@ fn nurbs(bytes: &[u8]) -> Option<NurbsDecoded> {
     if !closed || !c.done() {
         return None;
     }
-    let geometry = NurbsSurface {
-        degrees,
-        knots,
-        control_counts: counts,
-        control_points,
-        weights,
-    };
-    if !geometry.is_valid() {
-        return None;
-    }
-    let knot_limits = (|| {
-        let mut out = [0.; 4];
-        for axis in 0..2 {
-            let mut distinct = geometry.knots[axis].clone();
-            distinct.dedup();
-            for end in 0..2 {
-                let index = spans[2 * axis + end].checked_sub(1)? as usize;
-                let (a, z) = (*distinct.get(index)?, *distinct.get(index + 1)?);
-                let local = limits[2 * axis + end];
-                let eps = 64. * f64::EPSILON * a.abs().max(z.abs()).max(1.);
-                if local < -eps || local > z - a + eps {
-                    return None;
+    Some((limits, map, spans))
+}
+fn knot_limits(
+    geometry: &NurbsSurface,
+    spans: [u32; 4],
+    limits: [f64; 4],
+    fixed: bool,
+) -> Option<[f64; 4]> {
+    let mut out = [0.; 4];
+    for axis in 0..2 {
+        let mut distinct = geometry.knots[axis].clone();
+        distinct.dedup();
+        for end in 0..2 {
+            let index = spans[2 * axis + end].checked_sub(1)? as usize;
+            let (a, z) = (*distinct.get(index)?, *distinct.get(index + 1)?);
+            let local = limits[2 * axis + end];
+            let eps = 64. * f64::EPSILON * a.abs().max(z.abs()).max(1.);
+            if local < -eps || local > z - a + eps {
+                return None;
+            }
+            out[2 * axis + end] = a + local;
+            // The fixed-width profile currently supports a full, unscaled
+            // patch only. Partial charts require a separate trim rule.
+            if fixed
+                && if end == 0 {
+                    index != 0 || local != 0.
+                } else {
+                    index + 2 != distinct.len() || a + local != z
                 }
-                out[2 * axis + end] = a + local;
+            {
+                return None;
             }
         }
-        Some(out)
-    })();
-    Some((geometry, limits, map, spans, knot_limits))
+    }
+    Some(out)
 }
 fn rolling(bytes: &[u8]) -> Option<(crate::geometry::RollingBallJet, NativeRollingBallTail)> {
     let mut c = Cursor::new(bytes);
@@ -966,6 +1076,11 @@ fn packet(bytes: &[u8]) -> Option<ParameterPacket> {
     while !c.done() {
         values.push(c.number()?);
     }
+    // The full affine form writes the zero translation explicitly. Require
+    // the same identity and repeated limits as the short pair record.
+    if values.len() == 10 && selector == [10, 3, 0] && values[6] == 0. {
+        values.remove(6);
+    }
     if values.len() != 9
         || values[0] >= values[1]
         || values[2] <= 0.
@@ -1107,6 +1222,7 @@ pub(super) fn decode(
                 }
                 if f.class == 32
                     && let Some((tag, extra, control, jet)) = jet(payload)
+                    && (control != 0 || f.flag == 3)
                 {
                     b.add(jet.knots.len() * 7 + 1)?;
                     let id = format!("native:s{}:pc{}", stream.id, f.start);
@@ -1151,13 +1267,15 @@ pub(super) fn decode(
                 }
                 if f.class == 52
                     && f.family == b'A'
-                    && let Some((
+                    && let Some(NurbsDecoded {
+                        fixed_width,
                         geometry,
                         current_limits,
                         parameter_map,
                         limit_span_indices,
                         knot_limits,
-                    )) = nurbs(payload)
+                    }) = nurbs(payload)
+                    && (!fixed_width || f.flag == 3)
                 {
                     b.add(
                         geometry.control_points.len() * 2
@@ -1169,6 +1287,7 @@ pub(super) fn decode(
                     out.nurbs_carriers.push(NativeNurbsCarrier {
                         id,
                         run,
+                        fixed_width,
                         geometry,
                         current_limits,
                         parameter_map,
@@ -1618,6 +1737,7 @@ pub(super) fn validate_internal(
                 p.array_control,
                 p.jet.clone(),
             )
+            || (p.array_control == 0 && f.flag != 3)
             || f.width != p.frame_width
             || f.flag != p.frame_flag
             || f.token_bytes != p.header_token
@@ -1676,11 +1796,15 @@ pub(super) fn validate_internal(
             .ok_or_else(|| fail(Code::TopologyValidationInvalid, "native NURBS frame"))?;
         let value = nurbs(&bytes[f.payload..f.end])
             .ok_or_else(|| fail(Code::TopologyValidationInvalid, "native NURBS payload"))?;
-        if value.0 != p.geometry
-            || value.1 != p.current_limits
-            || value.2 != p.parameter_map
-            || p.limit_span_indices.is_some_and(|v| v != value.3)
-            || p.knot_limits.is_some_and(|v| Some(v) != value.4)
+        if value.fixed_width != p.fixed_width
+            || value.geometry != p.geometry
+            || value.current_limits != p.current_limits
+            || value.parameter_map != p.parameter_map
+            || p.limit_span_indices
+                .is_some_and(|v| v != value.limit_span_indices)
+            || p.knot_limits.is_some_and(|v| Some(v) != value.knot_limits)
+            || (value.fixed_width
+                && (f.flag != 3 || p.limit_span_indices.is_none() || p.knot_limits.is_none()))
         {
             return Err(fail(
                 Code::TopologyValidationInvalid,

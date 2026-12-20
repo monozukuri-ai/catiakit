@@ -15,7 +15,6 @@ import argparse
 import hashlib
 import json
 import math
-import os
 import platform
 import subprocess
 import sys
@@ -105,6 +104,7 @@ def main():
     parser.add_argument("--case", action="append", default=[], help="restrict to these case ids")
     parser.add_argument("--samples-per-edge", type=int, default=65)
     parser.add_argument("--grid", type=int, nargs=2, default=(41, 21))
+    parser.add_argument("--no-repair", action="store_true", help="skip the separate ShapeFix comparison")
     args = parser.parse_args()
     manifest = tomllib.loads((ROOT / "tests/corpus-manifest.toml").read_text("utf-8"))
     inventory = {r["path"]: r.get("step_candidates", []) for r in json.loads((ROOT / "tests/corpus/inventory.json").read_text("utf-8"))["files"] if r["kind"] == "catpart"}
@@ -126,7 +126,7 @@ def main():
         sample_errors = [e for e in samples["edges"] if e.get("error")] + [g for g in samples["surface_grids"] if g.get("error")]
         entry["sample_errors"] = [{"id": e["id"], "error": e["error"]} for e in sample_errors]
         try:
-            shape, repaired, build = catiakit_occt.build_shape(outcome, samples)
+            shape, repaired, build = catiakit_occt.build_shape(outcome, samples, repair=not args.no_repair)
         except Exception as error:  # noqa: BLE001 - kernel exceptions are not RuntimeError subclasses
             entry.update({"status": "build_failed", "error": f"{type(error).__name__}: {error}"})
             files.append(entry)
@@ -136,7 +136,10 @@ def main():
         built = catiakit_occt.shape_metrics(shape)
         entry["built"] = built
         if repaired is not None:
-            entry["repaired"] = catiakit_occt.shape_metrics(repaired)
+            try:
+                entry["repaired"] = catiakit_occt.shape_metrics(repaired)
+            except Exception as error:  # Keep the original comparison usable on kernel errors.
+                entry["repair_measurement_error"] = f"{type(error).__name__}: {error}"
         if args.step_dir:
             args.step_dir.mkdir(parents=True, exist_ok=True)
             catiakit_occt.write_step(shape, args.step_dir / f"{record['case_id']}-{record['authoring_version'].split()[0]}.stp")
@@ -150,7 +153,7 @@ def main():
             comparison = compare(built, reference)
             passes = sum(comparison[k] for k in ("volume_within_tolerance", "area_within_tolerance", "invariants_within_tolerance", "same_placement"))
             candidate = {"path": reference_path, "sha256": digest(ROOT / reference_path), "candidate_status": status, **reference, "comparison": comparison, "passes": passes}
-            if repaired is not None:
+            if "repaired" in entry:
                 candidate["comparison_after_repair"] = compare(entry["repaired"], reference)
             references.append(candidate)
         entry["references"] = references
@@ -173,7 +176,8 @@ def main():
             summary.update({"reference": entry["best_reference"].split("/")[-1], "dV": f"{entry['comparison']['volume_relative_difference']:.2e}", "dA": f"{entry['comparison']['area_relative_difference']:.2e}", "dC": f"{entry['comparison']['centroid_distance_mm']:.4f}", "dI": f"{entry['comparison']['principal_moments_relative_difference']:.2e}", "dFaces": entry["comparison"]["face_count_difference"]})
         print(json.dumps(summary))
     report = {
-        "schema_version": 1, "checked_at": datetime.now(timezone.utc).isoformat(), "platform": platform.platform(),
+        "schema_version": 2, "checked_at": datetime.now(timezone.utc).isoformat(), "platform": platform.platform(),
+        "repair_mode": "disabled" if args.no_repair else "independent_copy",
         "occt_version": __import__("OCP").__version__, "cli_sha256": digest(args.cli), "sampler_sha256": digest(args.sampler),
         "budgets": {"records": args.records, "steps": args.steps}, "samples_per_edge": args.samples_per_edge, "grid": list(args.grid),
         "tolerances": {"volume_relative": VOLUME_RELATIVE_TOLERANCE, "area_relative": AREA_RELATIVE_TOLERANCE, "centroid_mm": CENTROID_TOLERANCE_MM, "bounding_box_mm": BOUNDING_BOX_TOLERANCE_MM, "principal_moments_relative": MOMENT_RELATIVE_TOLERANCE},
@@ -181,7 +185,8 @@ def main():
         "files": files,
         "evidence_limits": [
             "Every STEP candidate of a case is compared; the best match is reported and the candidates' revision statuses stay as recorded in the manifest.",
-            "Kernel repairs (parametric curves, wire orientation, seams, degenerated edges) are applied by Open CASCADE and recorded per face; the decoded data is not modified.",
+            "Status, best reference and STEP output use the as-built shape. Optional ShapeFix measurements use an independent copy.",
+            "Agreement of global measures does not imply BRepCheck validity or equality of local geometry.",
             "Rolling-ball surfaces and procedural curves are approximated from samples; their notes are listed per model.",
             "STEP references were produced by another CAD exporter; a difference does not identify which side deviates.",
             "Face counts differ by construction between exporters and are diagnostic only.",

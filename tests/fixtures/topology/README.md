@@ -40,3 +40,18 @@ derived charts and do not establish a CATIA-authored degenerate production.
 rational NURBS weight programs, fragmented source ranges, opaque nested markers,
 and exact nonzero-domain endpoints. They establish no CATIA-authored positive
 example, native support-to-face binding, or explicit native zero-length edge.
+
+## Fixed-width records
+
+Run `python3 tools/corpus/create_fixed_fixtures.py` to regenerate these
+fixtures and the hashes in `fixed-expected.json`.
+
+| Case | Expected result |
+| --- | --- |
+| fixed-side | Two trimmed bicubic patches share a curved side. Eight oriented UV uses, no jet records. |
+| fixed-pair | A quarter cylinder adds a line shared with the first patch. A pair of quintic UV jets gives a common parameter. |
+| fixed-closed | Two revolved caps meet four cylinder sectors. Ten vertices, sixteen edges and eight faces form a closed shell with four pole transitions. |
+| fixed-row-gap | One shared control point differs by 0.01 mm. Withhold the shared curve. |
+| fixed-jet-bow | A derivative changes the interior while preserving the endpoints. Withhold the body. |
+| fixed-loop-conflict | A direction bit conflicts with the indexed cycle. Withhold the affected face binding. |
+| fixed-broken-turn | An incorrect half-turn angle invalidates one cap. Preserve the other cap and the cylinder. |

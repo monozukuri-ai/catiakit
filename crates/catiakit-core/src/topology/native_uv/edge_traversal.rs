@@ -73,9 +73,9 @@ impl NativeEdgeMapTraversal {
     }
 }
 
-fn definition(binding: &NativeBoundaryUv, use_: &NativeBoundUvUse) -> Option<([u32; 5], u8)> {
+fn definition(binding: &NativeBoundaryUv, use_: &NativeBoundUvUse) -> Option<Vec<u8>> {
     let source = &use_.edge_source;
-    // A five-reference terminal production is small. Do not allocate or scan
+    // A four- or five-reference terminal production is small. Do not allocate or scan
     // an unbounded public hex field to answer a single-edge query.
     if source.length > 64
         || !inside(&binding.factory_source, source)
@@ -104,14 +104,18 @@ fn definition(binding: &NativeBoundaryUv, use_: &NativeBoundUvUse) -> Option<([u
     if f.class != 0x5e || f.flag != 3 || f.token == 0 || f.end != bytes.len() {
         return None;
     }
-    let mut cursor = Cursor::new(&bytes[f.payload..f.end]);
+    Some(bytes[f.payload..f.end].to_vec())
+}
+
+fn compact(bytes: &[u8], edge_tag: u32) -> Option<([u32; 5], u8)> {
+    let mut cursor = Cursor::new(bytes);
     let mut refs = [0; 5];
     for tag in &mut refs {
         let r = parameter_maps::reference(&mut cursor)?;
         *tag = if r.encoding == NativeAllocationEncoding::OwnedChild {
-            use_.edge_tag.checked_add(r.value)?.checked_add(1)?
+            edge_tag.checked_add(r.value)?.checked_add(1)?
         } else {
-            use_.edge_tag.checked_sub(r.value)?
+            edge_tag.checked_sub(r.value)?
         };
         if *tag == 0 {
             return None;
@@ -137,6 +141,50 @@ impl NativeBoundaryUv {
         let use_ = targets.next().ok_or(EvaluationError::UnresolvedGeometry)?;
         if targets.next().is_some() {
             return Err(EvaluationError::UnresolvedGeometry);
+        }
+        let bytes = definition(self, use_).ok_or(EvaluationError::UnresolvedGeometry)?;
+        if self.revision == 4 {
+            let trim = use_
+                .fixed_trim
+                .as_ref()
+                .ok_or(EvaluationError::UnresolvedGeometry)?;
+            let ([a, z, p, q], control) =
+                fixed::edge_payload(&bytes, edge_tag).ok_or(EvaluationError::UnresolvedGeometry)?;
+            if use_.parameter_map.is_empty() || !matches!(control, 0x21 | 0x22) || a == z {
+                return Err(EvaluationError::UnresolvedGeometry);
+            }
+            if trim.vertex_tags != [a, z]
+                || trim.point_tags != [p, q]
+                || trim.control != control
+                || self
+                    .uses
+                    .iter()
+                    .filter(|u| u.edge_tag == edge_tag)
+                    .any(|u| {
+                        u.edge_source != use_.edge_source
+                            || u.representation_tag != use_.representation_tag
+                            || u.parameter_map != use_.parameter_map
+                            || u.edge_trim.is_some()
+                            || u.fixed_trim
+                                .as_ref()
+                                .is_none_or(|t| !trim.same_endpoints(t))
+                    })
+            {
+                return Err(EvaluationError::InvalidGeometry);
+            }
+            let result = NativeEdgeMapTraversal {
+                edge_tag,
+                representation_tag: use_.representation_tag,
+                vertex_tags: [a, z],
+                point_tags: [p, q],
+                target_uv_tag: use_.uv_tag,
+                control,
+                map_forward: control == 0x21,
+                map_target_parameters: trim.map_parameters,
+                source: use_.edge_source.clone(),
+            };
+            result.check()?;
+            return Ok(result);
         }
         let trim = use_
             .edge_trim
@@ -168,7 +216,8 @@ impl NativeBoundaryUv {
         {
             return Err(EvaluationError::UnresolvedGeometry);
         }
-        let (refs, control) = definition(self, use_).ok_or(EvaluationError::UnresolvedGeometry)?;
+        let (refs, control) =
+            compact(&bytes, edge_tag).ok_or(EvaluationError::UnresolvedGeometry)?;
         let point_tags = trim.endpoints.each_ref().map(|p| p.allocation_tag);
         if refs
             != [

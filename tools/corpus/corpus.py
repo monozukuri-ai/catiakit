@@ -72,6 +72,57 @@ def selected_members(z: ZipFile):
         yield info, p
 
 
+def preview_payload(data: bytes, audit: dict, preview: dict) -> bytes:
+    """Rebuild a recorded preview from native bytes through the recorded CATPreview extents."""
+    streams = [s for s in audit["streams"]
+               if s["name"] == "CATPreview" and s["directory"] == "outer"
+               and s["descriptor_file_offset"] == preview["stream_descriptor_file_offset"]]
+    if len(streams) != 1:
+        raise ValueError("recorded preview has no unique outer CATPreview stream")
+    payload = b"".join(data[e["file_offset"]:e["file_offset"] + e["size_bytes"]] for e in streams[0]["extents"])
+    if len(payload) != streams[0]["size_bytes"]:
+        raise ValueError("recorded CATPreview extents exceed the native file")
+    jpeg = payload[preview["jpeg_logical_offset"]:]
+    if len(jpeg) != preview["size_bytes"] or hashlib.sha256(jpeg).hexdigest() != preview["sha256"]:
+        raise ValueError("preview differs from the recorded inventory")
+    return jpeg
+
+
+def preview_target(record: dict, preview: dict) -> Path:
+    expected = DATA / "previews" / f"{record['sha256']}-{preview['stream_descriptor_file_offset']}.jpg"
+    if ROOT / preview["path"] != expected:
+        raise ValueError(f"unexpected preview path: {preview['path']}")
+    return expected
+
+
+def recorded_previews(inventory: list[dict]):
+    for record in inventory:
+        if record["kind"] != "catpart":
+            continue
+        for preview in record.get("stream_audit", {}).get("previews", []):
+            yield record, preview
+
+
+def extract_previews() -> int:
+    """Materialize the previews recorded by the inventory from the extracted native files."""
+    inventory_path = REPORTS / "inventory.json"
+    if not inventory_path.exists():
+        return 0
+    count = 0
+    for record, preview in recorded_previews(json.loads(inventory_path.read_text())["files"]):
+        native = ROOT / record["path"]
+        if not native.exists():
+            raise ValueError(f"inventory file not extracted: {record['path']}")
+        data = native.read_bytes()
+        if hashlib.sha256(data).hexdigest() != record["sha256"]:
+            raise ValueError(f"extracted file differs from the inventory: {record['path']}")
+        target = preview_target(record, preview)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(preview_payload(data, record["stream_audit"], preview))
+        count += 1
+    return count
+
+
 def fetch(sources: dict) -> None:
     for source in sources["archives"]:
         archive = DATA / "archives" / (source["id"] + ".zip")
@@ -92,6 +143,7 @@ def fetch(sources: dict) -> None:
                 with z.open(info) as incoming, target.open("wb") as outgoing:
                     shutil.copyfileobj(incoming, outgoing)
         print(f"verified and extracted {source['id']}")
+    print(f"extracted {extract_previews()} recorded previews")
 
 
 def case_info(name: str) -> dict:
@@ -418,12 +470,17 @@ def verify(sources: dict) -> None:
     inventory = json.loads((REPORTS / "inventory.json").read_text())["files"]
     if {(r["path"], r["sha256"]) for r in inventory} != {(r["path"], r["sha256"]) for r in manifest["file"]}:
         raise ValueError("inventory and manifest disagree")
-    for item in inventory:
-        if item["kind"] == "catpart":
-            for preview in item.get("stream_audit", {}).get("previews", []):
-                if digest(ROOT / preview["path"]) != preview["sha256"]:
-                    raise ValueError("extracted preview hash mismatch")
-    print(f"verified {len(sources['archives'])} archives and {len(manifest['file'])} extracted files")
+    previews = 0
+    for record, preview in recorded_previews(inventory):
+        jpeg = preview_payload((ROOT / record["path"]).read_bytes(), record["stream_audit"], preview)
+        target = preview_target(record, preview)
+        if not target.exists():
+            raise ValueError(f"extracted preview missing, run fetch: {preview['path']}")
+        if target.read_bytes() != jpeg:
+            raise ValueError(f"extracted preview differs from the native bytes: {preview['path']}")
+        previews += 1
+    print(f"verified {len(sources['archives'])} archives, {len(manifest['file'])} extracted files "
+          f"and {previews} previews")
 
 
 def main() -> None:

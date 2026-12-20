@@ -8,6 +8,28 @@ shape changes.
 
 ### Added
 
+- Fixed-width quintic UV jets and tensor NURBS patches, vertex-first edge
+  records, shared boundary rows and paired half-turn surfaces of revolution.
+  The `sample_native_edges` example evaluates the 3D edge and each saved
+  face-side curve in indexed vertex order.
+- Product attributes from the document's OSMX object stream, including part
+  number, revision, nomenclature and reference description. Each text value
+  carries the selector and dictionary locations.
+- Named CATProduct instances in component order, checked document-link
+  ordinals, nested reference ids and stored 12-component position candidates.
+- CATDrawing sheets, views, tables and text records with their original rich
+  text, explicit aliases and display strings for supported formatting.
+- Counted CFV2 directories with UTF-16 names, validated storage child lists,
+  and `ContainerInfo::child` for directory-local lookup. Child stream
+  extents can cross physical fragments of their owner.
+- Independently short or extended index counts, compressed first coordinates,
+  one-byte handle tables in kind 1 then 2 order, a second table delimiter,
+  and validated variants of the face and surface records.
+- The optional OCCT comparison accepts `--no-repair`. Its own report schema
+  is now 2 and records the repair mode and any repair failures. An array
+  range error during auxiliary adaptive integration is recorded separately
+  so that the fixed-order measurements remain available.
+
 - License notice set: PolyForm Noncommercial 1.0.0 with separate commercial
   licensing by UnRobotics Inc. (`LICENSE`, `COMMERCIAL-LICENSE.md`,
   `THIRD_PARTY_NOTICES.md`, `LICENSES/`, `docs/license.md`) and
@@ -39,6 +61,25 @@ shape changes.
 
 ### Changed
 
+- JSON report schema 5 adds `native_jet` pcurves, `revolution` supports,
+  a `fixed_width` marker on native NURBS carriers and revision 4 bindings
+  with `fixed_trim`. A single UV program omits
+  `parameter_map`. Completed populations in this profile keep their
+  `boundaries` and `native_boundary_uv` for validation. Check feature
+  coverage and body status when deciding whether a graph is complete.
+- JSON report schema 4 adds optional `metadata.product` and `metadata.drawing`,
+  per-stream object scopes and diagnostics for invalid frames, references,
+  attributes, unresolved links and unsupported text formatting. The default
+  metadata record limit increases from 4,096 to 8,192 to cover dictionary
+  entries and object pairs. Explicit limits still apply.
+- JSON report schema 3 adds `entry` on counted streams and empty declarations,
+  `counted_utf16_le` as a name form, `raw_face_payload_hex` on surface uses,
+  and the diagnostic `container.directory_hierarchy_invalid`. The global
+  stream id remains the extraction key. `max_streams` includes empty declarations.
+- Counted geometry streams must be unique siblings under the root
+  `SceneGraph` storage. Competing face groups retain their source ranges.
+  An unresolved nested directory prevents export of a partial document.
+
 - Default topology budgets are 2,000,000 records and 2,000,000,000 work
   steps (previously 250,000 and 50,000,000), so every development model of
   the corpus decodes with the defaults; CTC02 needed explicit flags before.
@@ -56,3 +97,17 @@ shape changes.
 - Diagnostics: `metadata.reference_invalid` is replaced by
   `metadata.storage_invalid`; `metadata.storage_conflict`,
   `metadata.link_invalid` and `container.directory_padding` are new.
+
+### Fixed
+
+- Counted names no longer include a printable byte-length word. The
+  metadata display name still omits the optional leading control character.
+- ShapeFix operates on an independent copy. Comparing the unchanged shapes
+  with NIST STEP references gives six matches in eleven rebuilt models.
+  The previous count of nine included changes made by the repair process.
+
+- `tools/corpus/corpus.py fetch` re-extracts the preview images recorded in
+  `tests/corpus/inventory.json` from the native files, and `verify` rebuilds
+  them from the recorded stream extents before comparing. A fresh checkout no
+  longer needs the survey outputs; their absence made the CI `corpus` job fail
+  at `verify`.

@@ -13,7 +13,12 @@ fn use_pcurve(
     for (i, h) in path.iter().enumerate() {
         let p = table.coords[*h as usize];
         let mut q = charts::inverse_metered(surface, p, b)?;
-        if charts::singular(surface, p) {
+        if let Some(u) = charts::meridian(surface, curve)
+            && charts::singular(surface, p)
+            && (i == 0 || i + 1 == path.len())
+        {
+            q[0] = u;
+        } else if charts::singular(surface, p) {
             if i != 0 && i + 1 != path.len() {
                 return Err(fail(
                     Code::TopologyDegenerateUnresolved,

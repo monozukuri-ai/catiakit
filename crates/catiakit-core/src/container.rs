@@ -5,6 +5,8 @@
 use crate::{Diagnostic, DiagnosticCode as Code, ParseLimits, Severity, binary::ByteReader};
 use serde::{Deserialize, Serialize};
 
+mod catalog;
+
 const MAGIC: &[u8] = b"V5_CFV2\0";
 const DIRECTORY_MAGIC: &[u8] = b"CATIA_V5 CB0001\0";
 const END: &[u8] = b"CB__END\0";
@@ -56,9 +58,39 @@ pub enum ExtentWordForm {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NameForm {
+    CountedUtf16Le,
     PrefixAsciiUtf16Le,
     InlineAsciiUtf16Le,
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    Storage,
+    Stream,
+}
+
+/// Identity in one native directory, distinct from the global stream id.
+/// The root storage has id 2 and parent 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryEntry {
+    pub id: u32,
+    pub parent_id: u32,
+    pub kind: EntryKind,
+    /// Includes any U+0003 or U+0005 marker, unlike the display name.
+    pub raw_name: String,
+    /// UTF-16LE bytes without the length field, terminator or padding.
+    pub name_range: FileRange,
+}
+
+impl DirectoryEntry {
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        self.raw_name
+            .strip_prefix(['\u{3}', '\u{5}'])
+            .unwrap_or(&self.raw_name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +109,8 @@ pub struct StreamInfo {
     pub descriptor_file_offset: u64,
     pub name: Option<String>,
     pub name_form: NameForm,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<DirectoryEntry>,
     pub logical_length: u64,
     pub extents: Vec<Extent>,
     /// Complete descriptor header, including uninterpreted words.
@@ -86,6 +120,8 @@ pub struct StreamInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnadmittedDescriptor {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<DirectoryEntry>,
     pub descriptor_file_offset: u64,
     pub raw_header_hex: String,
     pub reason: Code,
@@ -130,6 +166,36 @@ impl ContainerInfo {
     pub fn stream(&self, id: u32) -> Option<&StreamInfo> {
         self.streams.iter().find(|stream| stream.id == id)
     }
+
+    /// Resolve one nonempty child by its exact native name. Ambiguous names,
+    /// including collisions with empty declarations, have no unique result.
+    #[must_use]
+    pub fn child(
+        &self,
+        directory_id: u32,
+        parent_id: u32,
+        kind: EntryKind,
+        raw_name: &str,
+    ) -> Option<&StreamInfo> {
+        let directory = self.directories.get(directory_id as usize)?;
+        let matches = |entry: &DirectoryEntry| {
+            entry.parent_id == parent_id && entry.kind == kind && entry.raw_name == raw_name
+        };
+        if directory
+            .unadmitted_descriptors
+            .iter()
+            .any(|s| s.entry.as_ref().is_some_and(matches))
+        {
+            return None;
+        }
+        let mut candidates = directory
+            .stream_ids
+            .iter()
+            .filter_map(|&id| self.streams.get(id as usize))
+            .filter(|s| s.directory_id == directory_id && s.entry.as_ref().is_some_and(matches));
+        let first = candidates.next()?;
+        candidates.next().is_none().then_some(first)
+    }
 }
 
 fn failure(code: Code, offset: u64) -> Box<Diagnostic> {
@@ -171,15 +237,20 @@ fn bytes_at<'a>(data: &'a [u8], range: FileRange, limits: &ParseLimits) -> Resul
 #[derive(Default)]
 struct Budget {
     steps: u64,
+    declarations: u64,
     extents: u64,
     logical_bytes: u64,
 }
 
 impl Budget {
     fn step(&mut self, limits: &ParseLimits, offset: u64) -> Result<()> {
+        self.charge(1, limits, offset)
+    }
+
+    fn charge(&mut self, units: u64, limits: &ParseLimits, offset: u64) -> Result<()> {
         self.steps = self
             .steps
-            .checked_add(1)
+            .checked_add(units)
             .ok_or_else(|| failure(Code::ScanLimitExceeded, offset))?;
         if self.steps > limits.max_scan_steps {
             return Err(failure(Code::ScanLimitExceeded, offset));
@@ -286,6 +357,64 @@ fn validate_extent_list(extents: &[Extent], length: u64, body: FileRange) -> Res
     Ok(())
 }
 
+/// First physical piece of a logical range in a validated owner stream.
+fn first_piece(owner: &StreamInfo, offset: u64, length: u64) -> Option<FileRange> {
+    let index = owner
+        .extents
+        .partition_point(|e| e.logical_offset <= offset);
+    let extent = owner.extents.get(index.checked_sub(1)?)?;
+    let delta = offset.checked_sub(extent.logical_offset)?;
+    let available = extent.logical_length.checked_sub(delta)?;
+    (available > 0).then_some(FileRange {
+        offset: extent.file_range.offset.checked_add(delta)?,
+        length: length.min(available),
+    })
+}
+
+/// A directory is still represented by one contiguous file range.
+fn logical_range(owner: &StreamInfo, offset: u64, length: u64) -> Option<FileRange> {
+    first_piece(owner, offset, length).filter(|r| r.length == length)
+}
+
+/// A native child extent may cross several owner extents. Keep its source
+/// word on every piece and charge the additional pieces to the same limits.
+fn map_extents(
+    stream: &mut StreamInfo,
+    owner: &StreamInfo,
+    budget: &mut Budget,
+    limits: &ParseLimits,
+) -> Result<()> {
+    let at = stream.descriptor_file_offset;
+    let mut mapped = Vec::new();
+    for row in &stream.extents {
+        let mut used = 0;
+        while used < row.logical_length {
+            if used != 0 {
+                budget.step(limits, at)?;
+                if budget.extents >= limits.max_extents {
+                    return Err(failure(Code::ExtentCountExceeded, at));
+                }
+                budget.extents += 1;
+            }
+            // Source offsets and lengths were read as u32 and already
+            // checked against the logical body of the owner.
+            let physical_offset = row.physical_offset + used;
+            let piece = first_piece(owner, physical_offset, row.logical_length - used)
+                .ok_or_else(|| failure(Code::ExtentRangeInvalid, at))?;
+            mapped.push(Extent {
+                file_range: piece,
+                physical_offset,
+                logical_offset: row.logical_offset + used,
+                logical_length: piece.length,
+                trailing_word: row.trailing_word,
+            });
+            used += piece.length;
+        }
+    }
+    stream.extents = mapped;
+    Ok(())
+}
+
 /// The sentinel normally ends the directory. Some older documents declare a
 /// directory length that continues with zero bytes after the sentinel; that
 /// padding is retained as an opaque range and is never scanned for descriptors.
@@ -307,6 +436,8 @@ fn sentinel_position(directory: &[u8]) -> Option<usize> {
 
 struct DirectoryRequest {
     base: u64,
+    /// Directory start in this container's logical address space.
+    directory_offset: u64,
     range: FileRange,
     kind: DirectoryKind,
     depth: u32,
@@ -323,6 +454,7 @@ fn parse_directory(
 ) -> Result<()> {
     let DirectoryRequest {
         base,
+        directory_offset,
         range,
         kind,
         depth,
@@ -347,15 +479,11 @@ fn parse_directory(
     let reader = ByteReader::new(directory, range.offset, limits)
         .map_err(|e| Box::new(e.into_diagnostic()))?;
     let header_length = if kind == DirectoryKind::Outer { 64 } else { 16 };
-    let body_start = base
-        .checked_add(header_length)
-        .ok_or_else(|| failure(Code::OffsetOverflow, base))?;
-    let body_length = range
-        .offset
-        .checked_sub(body_start)
+    let body_length = directory_offset
+        .checked_sub(header_length)
         .ok_or_else(|| failure(Code::DirectoryRangeInvalid, range.offset))?;
     let body = FileRange {
-        offset: body_start,
+        offset: header_length,
         length: body_length,
     };
     let directory_id = u32::try_from(info.directories.len())
@@ -366,13 +494,37 @@ fn parse_directory(
         offset: range.offset,
         length: 16,
     }];
-    let mut ds = 16;
+    let catalog = catalog::Catalog::open(directory, range.offset, stop, limits)?;
+    if let Some(catalog) = &catalog
+        && catalog.count as u64 > limits.max_streams.saturating_sub(budget.declarations)
+    {
+        return Err(failure(Code::StreamCountExceeded, range.offset + 23));
+    }
+    let (mut ds, stop) = catalog.as_ref().map_or((16, stop), |c| (c.first, c.end));
     while ds < stop {
         budget.step(limits, range.offset + ds as u64)?;
-        let name = name_at(directory, ds, range.offset, limits, budget)?;
-        let strong = name
-            .as_ref()
-            .is_some_and(|n| n.form == NameForm::PrefixAsciiUtf16Le);
+        let (name, entry) = if let Some(catalog) = &catalog {
+            let (descriptor, entry) = catalog.entry(
+                directory,
+                ds,
+                streams.len() + unadmitted.len(),
+                limits,
+                budget,
+            )?;
+            ds = descriptor;
+            let name = DecodedName {
+                text: entry.display_name().to_owned(),
+                form: NameForm::CountedUtf16Le,
+                start: (entry.name_range.offset - range.offset - 2) as usize,
+            };
+            (Some(name), Some(entry))
+        } else {
+            (name_at(directory, ds, range.offset, limits, budget)?, None)
+        };
+        let strong = entry.is_some()
+            || name
+                .as_ref()
+                .is_some_and(|n| n.form == NameForm::PrefixAsciiUtf16Le);
         if ds + 84 > stop {
             if strong {
                 return Err(failure(Code::DescriptorInvalid, range.offset + ds as u64));
@@ -386,11 +538,13 @@ fn parse_directory(
             let name = name
                 .as_ref()
                 .ok_or_else(|| failure(Code::DescriptorInvalid, range.offset + ds as u64))?;
-            if unadmitted.len() as u64 >= limits.max_streams {
+            if budget.declarations >= limits.max_streams {
                 return Err(failure(Code::StreamCountExceeded, range.offset + ds as u64));
             }
+            budget.declarations += 1;
             unadmitted.push(UnadmittedDescriptor {
                 name: name.text.clone(),
+                entry,
                 descriptor_file_offset: range.offset + ds as u64,
                 raw_header_hex: hex(&directory[ds..ds + 84]),
                 reason: Code::EmptyDeclarationUnverified,
@@ -448,12 +602,11 @@ fn parse_directory(
             budget.step(limits, range.offset + at)?;
             let physical = u32_at(&reader, at)?;
             let size = u32_at(&reader, at + 4)?;
-            let file_offset = base
-                .checked_add(physical)
-                .ok_or_else(|| failure(Code::OffsetOverflow, range.offset + at))?;
+            // First validate native offsets in the enclosing logical body.
+            // Nested file ranges are translated after checking the row words.
             extents.push(Extent {
                 file_range: FileRange {
-                    offset: file_offset,
+                    offset: physical,
                     length: size,
                 },
                 physical_offset: physical,
@@ -476,9 +629,10 @@ fn parse_directory(
             ds += 1;
             continue;
         }
-        if info.streams.len() as u64 + streams.len() as u64 >= limits.max_streams {
+        if budget.declarations >= limits.max_streams {
             return Err(failure(Code::StreamCountExceeded, range.offset + ds as u64));
         }
+        budget.declarations += 1;
         if length > limits.max_stream_bytes {
             return Err(failure(
                 Code::StreamLimitExceeded,
@@ -510,6 +664,7 @@ fn parse_directory(
             descriptor_file_offset: range.offset + ds as u64,
             name_form: name.as_ref().map_or(NameForm::Unknown, |n| n.form),
             name: name.map(|n| n.text),
+            entry,
             logical_length: length,
             extents,
             raw_header_hex: hex(&directory[ds..ds + 84]),
@@ -540,6 +695,23 @@ fn parse_directory(
     if form == ExtentWordForm::Unknown {
         diagnostics.push(warning(Code::ExtentWordUnknown, range.offset));
     }
+    if let Some(owner) = owner {
+        let parent = &info.streams[owner as usize];
+        for stream in &mut streams {
+            map_extents(stream, parent, budget, limits)?;
+        }
+    }
+    let stop = if let Some(catalog) = catalog {
+        catalog.validate(data, &streams, &unadmitted, limits, budget)?;
+        // The four-byte size immediately before the sentinel was validated.
+        occupied.push(FileRange {
+            offset: range.offset + stop as u64,
+            length: 4,
+        });
+        stop + 4
+    } else {
+        stop
+    };
     if streams.is_empty() {
         diagnostics.push(warning(Code::DirectoryGrammarUnknown, range.offset));
     }
@@ -613,6 +785,7 @@ pub(crate) fn parse(
         data,
         DirectoryRequest {
             base: 0,
+            directory_offset: offset,
             range: FileRange { offset, length },
             kind: DirectoryKind::Outer,
             depth: 0,
@@ -667,11 +840,16 @@ pub(crate) fn parse(
         if depth > limits.max_nesting_depth {
             return Err(failure(Code::NestingLimitExceeded, position));
         }
-        if let Some(existing) = info
-            .directories
-            .iter_mut()
-            .find(|d| d.container_offset == position)
-        {
+        if let Some(existing) = info.directories.iter_mut().find(|d| {
+            d.container_offset == position
+                && d.owner_stream_ids.first().is_some_and(|&id| {
+                    info.streams[id as usize]
+                        .extents
+                        .iter()
+                        .map(|e| e.file_range)
+                        .eq(stream.extents.iter().map(|e| e.file_range))
+                })
+        }) {
             existing.owner_stream_ids.push(stream.id);
             index += 1;
             continue;
@@ -681,31 +859,18 @@ pub(crate) fn parse(
             .map_err(|e| Box::new(e.into_diagnostic()))?;
         let delta = u32_at(&header, 8)?;
         let size = u32_at(&header, 12)?;
-        let directory = position
-            .checked_add(delta)
-            .ok_or_else(|| failure(Code::OffsetOverflow, position))?;
-        let end = directory
-            .checked_add(size)
-            .ok_or_else(|| failure(Code::OffsetOverflow, position))?;
-        if delta < 16
-            || !first.file_range.contains(FileRange {
-                offset: position,
-                length: end - position,
-            })
-        {
+        let Some(directory) = logical_range(stream, delta, size).filter(|_| delta >= 16) else {
             diagnostics.push(warning(Code::NestedStorageUnsupported, position));
             index += 1;
             continue;
-        }
+        };
         let owner = stream.id;
         parse_directory(
             data,
             DirectoryRequest {
                 base: position,
-                range: FileRange {
-                    offset: directory,
-                    length: size,
-                },
+                directory_offset: delta,
+                range: directory,
                 kind: DirectoryKind::Nested,
                 depth,
                 owner: Some(owner),

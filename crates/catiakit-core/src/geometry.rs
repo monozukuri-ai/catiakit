@@ -847,6 +847,9 @@ pub struct CurveRecord {
 pub struct SurfaceUse {
     pub population_id: u32,
     pub face_ordinal: u32,
+    /// Last four bytes of the corresponding eight-byte face row, in source order.
+    #[serde(default)]
+    pub raw_face_payload_hex: String,
     pub definition_id: String,
     pub orientation_sign: i8,
     pub body_id: Option<String>,

@@ -112,6 +112,11 @@ def main():
             entry.update({"result": "mismatch", "differences": [{"field": "sha256", "expected": expected["sha256"], "observed": record["sha256"]}]})
         else:
             entry["differences"] = differences(expected, observed)
+            if report_schema_version != expectations["report_schema_version"]:
+                entry["differences"].append({
+                    "field": "report_schema_version", "expected": expectations["report_schema_version"],
+                    "observed": report_schema_version,
+                })
             entry["result"] = "mismatch" if entry["differences"] else "matched"
         files.append(entry)
         summary = {"case_id": entry["case_id"], "result": entry["result"], "topology": observed["features"]["topology"], "faces": observed["counts"].get("faces", 0), "edges": observed["counts"].get("edges", 0), "bodies": [b["kind"] for b in observed["bodies"]], "seconds": entry["decode_seconds"]}

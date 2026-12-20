@@ -16,6 +16,7 @@ mod boundary;
 mod charts;
 mod intersections;
 mod native_curve_binding;
+mod native_revolution;
 mod native_support_binding;
 mod native_uv;
 mod nurbs_binding;
@@ -28,12 +29,12 @@ pub use native_uv::{
     NativeAllocationEncoding, NativeAllocationReference, NativeBoundSupport, NativeBoundUvGeometry,
     NativeBoundUvUse, NativeBoundaryUv, NativeBoundaryUvSummary, NativeCarrier,
     NativeCountedReferenceFields, NativeCountedReferenceFrame, NativeEdgeGapSample,
-    NativeEdgeMapTraversal, NativeEndpointImages, NativeJetPair, NativeMapCoordinate,
-    NativeMapCoordinateEncoding, NativeNurbsCarrier, NativeNurbsCurveImage,
+    NativeEdgeMapTraversal, NativeEndpointImages, NativeFixedTrim, NativeJetPair,
+    NativeMapCoordinate, NativeMapCoordinateEncoding, NativeNurbsCarrier, NativeNurbsCurveImage,
     NativeNurbsParameterObjects, NativePairedUvEdge, NativeParameterCircleFields,
     NativeParameterLine, NativeParameterLineFields, NativeParameterLineGeometry,
     NativeParameterMap, NativeParameterMapContext, NativeParameterMapFields, NativeParameterQuery,
-    NativeParameterRelation, NativePcurve, NativePlaneSupport, NativeRecordRun,
+    NativeParameterRelation, NativePcurve, NativePlaneSupport, NativeRecordRun, NativeRevolution,
     NativeRollingBallCarrier, NativeRollingBallTail, NativeRuledCarrier, NativeSphereMeridian,
     NativeTargetParameterQuery, NativeUvEdgeTrim, NativeUvEndpoint, NativeUvModel,
     NativeUvSupportChart, NativeUvUseOrientation, NativeUvValidationSummary,
@@ -175,6 +176,14 @@ pub struct Vertex {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PcurveGeometry {
+    /// The second saved jet of an identity correspondence. Its parameter
+    /// interval follows the coedge, including traversal in reverse.
+    NativeJet {
+        pcurve: String,
+        parameter_map: String,
+        jet: Box<UvJet>,
+        parameter_range: [f64; 2],
+    },
     /// Exact analytic inversion of the 3D curve. Guides select periodic branches
     /// only; they do not interpolate the curve or supply its geometric locus.
     AnalyticProjection {
@@ -202,6 +211,13 @@ impl PcurveGeometry {
             return Err(Code::TopologyPcurveInvalid);
         }
         let value = match self {
+            Self::NativeJet {
+                jet,
+                parameter_range,
+                ..
+            } => jet
+                .evaluate(interval_parameter(*parameter_range, q))
+                .map_err(|_| Code::TopologyPcurveInvalid)?,
             Self::AnalyticProjection {
                 surface,
                 curve,
@@ -462,25 +478,44 @@ struct IndexTable {
     source: StreamSpan,
     auxiliary: u32,
 }
+const INDEX_PREFIX: &[u8] = &[0xff, 0xff, 2, 0, 1];
+
+// Each field chooses its own representation. Even a small value may be
+// stored in the extended form, independently of the edge handle width.
+fn index_count(bytes: &[u8], cursor: &mut usize) -> Result<u32> {
+    let lead = *bytes
+        .get(*cursor)
+        .ok_or_else(|| fail(Code::TopologySourceUnsupported, "truncated index count"))?;
+    *cursor += 1;
+    if lead != 0xff {
+        return Ok(u32::from(lead));
+    }
+    let value = word(bytes, *cursor)?;
+    *cursor += 4;
+    Ok(value)
+}
+
 fn index_candidate(raw: &RawSource, p: usize, b: &mut Budget<'_>) -> Result<IndexTable> {
     let bytes = &raw.main[..raw.prefix_end];
-    let n = word(bytes, p + 6)? as usize;
-    let auxiliary = word(bytes, p + 11)?;
-    if n == 0 || bytes.get(p + 10) != Some(&255) || bytes.get(p + 15..p + 18) != Some(&[0, 0, 0]) {
+    let mut cursor = p + INDEX_PREFIX.len();
+    let n = index_count(bytes, &mut cursor)? as usize;
+    let auxiliary = index_count(bytes, &mut cursor)?;
+    if n == 0 || bytes.get(cursor..cursor + 3) != Some(&[0, 0, 0]) {
         return Err(fail(Code::TopologySourceUnsupported, "index header"));
     }
-    // At least one control bit per coordinate must fit before reserving memory.
-    if n > bytes.len().saturating_sub(p + 19).saturating_mul(4) {
+    cursor += 3;
+    let mode = *bytes
+        .get(cursor)
+        .ok_or_else(|| fail(Code::TopologySourceUnsupported, "index mode"))?;
+    cursor += 1;
+    // At least two control bits per coordinate triple must fit.
+    if n.div_ceil(4) > bytes.len().saturating_sub(cursor) {
         return Err(fail(
             Code::TopologySourceUnsupported,
             "index count exceeds source",
         ));
     }
     b.add(n)?;
-    let mode = *bytes
-        .get(p + 18)
-        .ok_or_else(|| fail(Code::TopologySourceUnsupported, "index mode"))?;
-    let mut cursor = p + 19;
     let mut coords = Vec::new();
     if mode == 1 {
         if n > bytes.len().saturating_sub(cursor) / 12 {
@@ -500,26 +535,18 @@ fn index_candidate(raw: &RawSource, p: usize, b: &mut Budget<'_>) -> Result<Inde
             .get(cursor..cursor + count)
             .ok_or_else(|| fail(Code::TopologySourceUnsupported, "index controls"))?;
         cursor += count;
-        if bytes.get(cursor) != Some(&255) {
-            return Err(fail(Code::TopologySourceUnsupported, "index scalar header"));
-        }
-        cursor += 1;
-        let scalars = word(bytes, cursor)? as usize;
-        cursor += 4;
-        let scalar_start = cursor;
+        let scalars = index_count(bytes, &mut cursor)? as usize;
         if scalars > bytes.len().saturating_sub(cursor) / 4 {
             return Err(fail(Code::TopologySourceUnsupported, "index scalar extent"));
         }
+        let scalar_end = cursor + scalars * 4;
+        // The initial predictor is the origin. The same two-bit code
+        // applies to every row, including row zero. Candidate endpoints
+        // must still bind uniquely to the independently counted vertices.
         let mut previous = [0.; 3];
         for i in 0..n {
             b.work(1)?;
             let code = (controls[i / 4] >> (2 * (i % 4))) & 3;
-            if i == 0 && code != 0 {
-                return Err(fail(
-                    Code::TopologySourceUnsupported,
-                    "first index row is not explicit",
-                ));
-            }
             let first = match code {
                 0 => 0,
                 1 => 3,
@@ -528,12 +555,12 @@ fn index_candidate(raw: &RawSource, p: usize, b: &mut Budget<'_>) -> Result<Inde
             };
             let mut point = previous;
             for x in &mut point[first..] {
-                *x = scalar(bytes, &mut cursor)?;
+                *x = scalar(&bytes[..scalar_end], &mut cursor)?;
             }
             coords.push(point);
             previous = point;
         }
-        if cursor - scalar_start != scalars * 4 {
+        if cursor != scalar_end {
             return Err(fail(
                 Code::TopologySourceUnsupported,
                 "index scalar count mismatch",
@@ -564,22 +591,33 @@ fn choose_index(
             duplicates.insert(key(p.position));
         }
     }
-    let mut accepted = Vec::new();
-    let mut failures = Vec::new();
-    for p in 0..raw.prefix_end.saturating_sub(18) {
+    // Every candidate is tested against the same serialized handles.
+    // Scan them once, even if the prefix contains many short false hits.
+    let mut largest_handle = 0;
+    for &h in raw
+        .edges
+        .iter()
+        .flat_map(|e| &e.handles)
+        .chain(raw.packets.iter().flat_map(|p| &p.handles))
+    {
         b.work(1)?;
-        if raw.main.get(p..p + 6) != Some(&[255, 255, 2, 0, 1, 255]) {
+        largest_handle = largest_handle.max(h as usize);
+    }
+    let mut accepted = None;
+    let mut attempts = 0usize;
+    let mut last_failure = None;
+    for (p, header) in raw.main[..raw.prefix_end]
+        .windows(INDEX_PREFIX.len())
+        .enumerate()
+    {
+        b.work(1)?;
+        if header != INDEX_PREFIX {
             continue;
         }
+        attempts += 1;
         let candidate = (|| {
             let table = index_candidate(raw, p, b)?;
-            if raw
-                .edges
-                .iter()
-                .flat_map(|e| &e.handles)
-                .chain(raw.packets.iter().flat_map(|p| &p.handles))
-                .any(|h| *h as usize >= table.coords.len())
-            {
+            if largest_handle >= table.coords.len() {
                 return Err(fail(
                     Code::TopologyBoundaryInvalid,
                     "handle outside index table",
@@ -629,25 +667,30 @@ fn choose_index(
             Ok((table, endpoints))
         })();
         match candidate {
-            Ok(value) => accepted.push(value),
+            Ok(_) if accepted.is_some() => {
+                return Err(fail(
+                    Code::TopologySourceUnsupported,
+                    "multiple complete endpoint index tables",
+                ));
+            }
+            Ok(value) => accepted = Some(value),
             Err(e) if e.code.is_resource_limit() => return Err(e),
-            Err(e) => failures.push(e),
+            Err(e) => last_failure = Some(e),
         }
     }
-    if accepted.len() != 1 {
-        if accepted.is_empty()
-            && failures.len() == 1
-            && failures[0].code == Code::TopologyEndpointAmbiguous
-        {
-            return Err(failures.remove(0));
-        }
-        return Err(fail(
-            Code::TopologySourceUnsupported,
-            "no unique complete endpoint index table",
-        ));
+    if let Some((table, ends)) = accepted {
+        return Ok((table, ends, map));
     }
-    let (table, ends) = accepted.remove(0);
-    Ok((table, ends, map))
+    if attempts == 1
+        && let Some(error) = last_failure
+        && error.code == Code::TopologyEndpointAmbiguous
+    {
+        return Err(error);
+    }
+    Err(fail(
+        Code::TopologySourceUnsupported,
+        "no complete endpoint index table",
+    ))
 }
 
 fn mesh_boundaries(packet: &RawPacket, b: &mut Budget<'_>) -> Result<(Vec<Vec<u32>>, usize)> {
@@ -874,6 +917,7 @@ fn prepare_uv(
     for wire in wires.iter_mut() {
         charts::prepare(wire, &surfaces[wire.face].geometry, curves, table, b)?;
     }
+    charts::align_cylinder_loops(wires, surfaces, b)?;
     classify_uv(wires, surfaces.len(), b)
 }
 
@@ -1198,12 +1242,14 @@ fn resolve_geometry(
                     }
                     [0., length]
                 }
-            } else if matches!(
-                curve.geometry,
-                CurveGeometry::Nurbs { .. }
-                    | CurveGeometry::SurfaceJet { .. }
-                    | CurveGeometry::RollingIntersection { .. }
-            ) {
+            } else if curve.parameterization == native_revolution::ARC
+                || matches!(
+                    curve.geometry,
+                    CurveGeometry::Nurbs { .. }
+                        | CurveGeometry::SurfaceJet { .. }
+                        | CurveGeometry::RollingIntersection { .. }
+                )
+            {
                 curve
                     .parameter_interval
                     .ok_or_else(|| fail(Code::TopologyTrimUnresolved, "native NURBS interval"))?
@@ -1525,8 +1571,6 @@ fn build_population(
     analytic_evidence: &mut Option<AnalyticPartial>,
 ) -> Result<TopologyModel> {
     let pid = pop.id;
-    let prefix = format!("p{pid}:brep");
-    let body_id = format!("{prefix}:body");
     let points: Vec<_> = geometry
         .points
         .iter()
@@ -1716,7 +1760,21 @@ fn build_population(
         native_uv,
         b,
     )?;
+    let mut fixed = None;
     if let Some(native) = native_uv {
+        if let Some(boundary) = boundary_evidence.as_ref() {
+            fixed = native_support_binding::recover_fixed(
+                data,
+                geometry,
+                &mut surfaces,
+                &mut curves,
+                boundary,
+                &wires,
+                &binding.0,
+                native,
+                b,
+            )?;
+        }
         for (e, curve) in curves.iter_mut().enumerate() {
             let owners: Vec<_> = wires
                 .iter()
@@ -1751,7 +1809,7 @@ fn build_population(
                     boundary_evidence
                         .as_ref()
                         .ok_or_else(|| fail(Code::TopologyUnavailable, "partial boundary"))?,
-                    native_uv,
+                    native_uv.filter(|_| fixed.is_none()),
                     b,
                 )?;
                 *analytic_evidence = Some(partial::recover(
@@ -1774,7 +1832,7 @@ fn build_population(
             boundary_evidence
                 .as_ref()
                 .ok_or_else(|| fail(Code::TopologyUnavailable, "partial boundary"))?,
-            native_uv,
+            native_uv.filter(|_| fixed.is_none()),
             b,
         )?;
         *analytic_evidence = Some(partial::recover(
@@ -1786,19 +1844,90 @@ fn build_population(
             detail: format!("face {issue_ordinal}: unresolved strict carrier/trim integration"),
         });
     }
+    let boundary = boundary_evidence
+        .as_ref()
+        .ok_or_else(|| fail(Code::TopologyUnavailable, "population boundary"))?;
+    let result = assemble(
+        geometry,
+        Assembly {
+            raw,
+            boundary,
+            fixed: fixed.as_ref().zip(native_uv),
+            points: &points,
+            surfaces: &mut surfaces,
+            curves: &curves,
+            wires: &mut wires,
+            uses: &uses,
+            surface_uses: &surface_uses,
+            intervals: &intervals,
+            binding: &binding,
+        },
+        b,
+    );
+    match result {
+        Ok(mut out) => {
+            if let Some(source) = fixed {
+                out.native_boundary_uv.push(source);
+                out.boundaries.push(boundary.clone());
+            }
+            Ok(out)
+        }
+        Err(error) => {
+            if fixed.is_some() && !error.code.is_resource_limit() {
+                *analytic_evidence = Some(partial::recover(
+                    &surfaces, &curves, &wires, raw, &binding, b,
+                )?);
+            }
+            Err(error)
+        }
+    }
+}
+
+// Retain the qualified carriers if a later wire or shell check fails.
+struct Assembly<'a> {
+    raw: &'a RawSource,
+    boundary: &'a BoundaryPopulation,
+    fixed: Option<(&'a NativeBoundaryUv, &'a NativeUvModel)>,
+    points: &'a [PointRecord],
+    surfaces: &'a mut [SurfaceRecord],
+    curves: &'a [CurveRecord],
+    wires: &'a mut [Wire],
+    uses: &'a [CurveUse],
+    surface_uses: &'a [SurfaceUse],
+    intervals: &'a [[f64; 2]],
+    binding: &'a EndpointBinding,
+}
+
+fn assemble(
+    geometry: &mut GeometryModel,
+    input: Assembly<'_>,
+    b: &mut Budget<'_>,
+) -> Result<TopologyModel> {
+    let Assembly {
+        raw,
+        boundary,
+        fixed,
+        points,
+        surfaces,
+        curves,
+        wires,
+        uses,
+        surface_uses,
+        intervals,
+        binding,
+    } = input;
+    if let Some((source, _)) = fixed {
+        native_uv::allocations::check_cycles(boundary, source, b)?;
+    }
+    let pid = boundary.population_id;
+    let prefix = format!("p{pid}:brep");
+    let body_id = format!("{prefix}:body");
     let (table, ends, _) = binding;
-    intersections::rechart_spheres(&mut surfaces, &curves, &wires, raw, &table, b)?;
-    prepare_uv(&mut wires, &surfaces, &curves, &table, b)?;
-    let flips = orient_wires(&wires, curves.len(), &uses, b)?;
+    intersections::rechart_spheres(surfaces, curves, wires, raw, table, b)?;
+    prepare_uv(wires, surfaces, curves, table, b)?;
+    let flips = orient_wires(wires, curves.len(), uses, b)?;
     let mut out = TopologyModel::default();
-    out.scopes.push(TopologyScope {
-        population_id: pid,
-        index_table_source: table.source.clone(),
-        index_entry_count: table.coords.len() as u32,
-        uninterpreted_auxiliary_word: table.auxiliary,
-        triangle_count: triangle_count as u64,
-        endpoint_binding: "unique_bit_exact_counted_vertex_coordinates".into(),
-    });
+    out.scopes.push(boundary.index_scope.clone());
     let vertex_id = |i: usize| format!("{prefix}:v{i}");
     let edge_id = |i: usize| format!("{prefix}:e{i}");
     let face_id = |i: usize| format!("{prefix}:f{i}");
@@ -1871,22 +2000,22 @@ fn build_population(
                     }]
                 })
                 .collect();
-            b.work(
-                (path.len() as u64).saturating_mul(charts::curve_cost(&curves[o.edge].geometry)),
-            )?;
-            b.add(charts::carrier_records(
-                &surfaces[wire.face].geometry,
-                &curves[o.edge].geometry,
-            ))?;
-            let guides =
-                charts::guides(&curves[o.edge].geometry, interval, &path, &uv_path, &table)?;
-            let pc = pcurve(
-                &surfaces[wire.face].geometry,
-                &curves[o.edge].geometry,
-                interval,
-                uv_path[0],
-                guides,
-            )?;
+            let surface = &surfaces[wire.face];
+            let curve = &curves[o.edge];
+            let pc = if native_support_binding::uses_source_jet(surface, curve) {
+                native_support_binding::source_jet(surface, curve, interval, fixed, b)?
+            } else {
+                b.work((path.len() as u64).saturating_mul(charts::curve_cost(&curve.geometry)))?;
+                b.add(charts::carrier_records(&surface.geometry, &curve.geometry))?;
+                let guides = charts::guides(&curve.geometry, interval, &path, &uv_path, table)?;
+                pcurve(
+                    &surface.geometry,
+                    &curve.geometry,
+                    interval,
+                    uv_path[0],
+                    guides,
+                )?
+            };
             let coedge_id = format!("{prefix}:c{w}_{i}");
             let pcurve_id = format!("{prefix}:uv{w}_{i}");
             out.pcurves.push(Pcurve {
@@ -1918,7 +2047,7 @@ fn build_population(
             singular_transitions: Vec::new(),
         });
     }
-    singular::capture(&mut out, &surfaces, &points, b)?;
+    singular::capture(&mut out, surfaces, points, b)?;
     let mut by_edge: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, c) in out.coedges.iter().enumerate() {
         by_edge.entry(c.edge.clone()).or_default().push(i);
@@ -1987,7 +2116,7 @@ fn build_population(
         let face_set: BTreeSet<_> = faces.iter().copied().collect();
         let mut shell_edges = BTreeSet::new();
         let mut shell_vertices = BTreeSet::new();
-        for w in &wires {
+        for w in wires.iter() {
             if face_set.contains(&w.face) {
                 for o in &w.occurrences {
                     shell_edges.insert(o.edge);
@@ -2083,15 +2212,15 @@ fn build_population(
             .as_ref()
             .is_none_or(|id| !resolved.contains(id))
     });
-    for s in &surfaces {
+    for s in surfaces.iter() {
         let target = geometry.surfaces.iter_mut().find(|x| x.id == s.id).unwrap();
         *target = s.clone();
     }
-    for c in &curves {
+    for c in curves {
         let target = geometry.curves.iter_mut().find(|x| x.id == c.id).unwrap();
         *target = c.clone();
     }
-    validate_impl(geometry, &out, b)?;
+    validate_impl(geometry, &out, fixed, b)?;
     out.bodies[0].export_eligible = true;
     for p in &mut geometry.populations {
         if p.id == pid {
@@ -2169,6 +2298,7 @@ fn uv_distance(surface: &SurfaceGeometry, a: [f64; 2], c: [f64; 2]) -> f64 {
 fn validate_impl(
     geometry: &GeometryModel,
     t: &TopologyModel,
+    pending: Option<(&NativeBoundaryUv, &NativeUvModel)>,
     b: &mut Budget<'_>,
 ) -> Result<ValidationSummary> {
     let mut bound_populations = BTreeSet::new();
@@ -2196,8 +2326,14 @@ fn validate_impl(
             )
         })?;
         native_uv::allocations::validate(geometry, boundary, binding, native, b)?;
+        if binding.revision == 4
+            && t.bodies.iter().any(|body| {
+                body.population_id == binding.population_id && body.kind != BodyKind::Unresolved
+            })
+        {
+            native_uv::allocations::check_cycles(boundary, binding, b)?;
+        }
     }
-    native_support_binding::validate(t, b)?;
     b.add(
         t.bodies.len()
             + t.regions.len()
@@ -2345,7 +2481,8 @@ fn validate_impl(
             return Err(fail(Code::TopologyBoundaryInvalid, "empty ordered loop"));
         }
         let face = member(&faces, &boundary.face)?;
-        let surface = &member(&surfaces, &face.surface)?.geometry;
+        let surface_record = *member(&surfaces, &face.surface)?;
+        let surface = &surface_record.geometry;
         let mut uv_polygon = Vec::new();
         b.add(boundary.singular_transitions.len())?;
         let mut transition_ids = BTreeSet::new();
@@ -2428,7 +2565,34 @@ fn validate_impl(
                     "edge parameter direction mismatch",
                 ));
             }
+            let curve_record = *member(&curves, &edge.curve)?;
+            if native_support_binding::uses_source_jet(surface_record, curve_record)
+                || matches!(pc.geometry, PcurveGeometry::NativeJet { .. })
+            {
+                b.work(t.native_boundary_uv.len() as u64)?;
+                let source = pending.or_else(|| {
+                    t.native_boundary_uv
+                        .iter()
+                        .find(|a| a.population_id == surface_record.population_id)
+                        .zip(t.native_uv.as_ref())
+                });
+                if pc.geometry
+                    != native_support_binding::source_jet(
+                        surface_record,
+                        curve_record,
+                        expected,
+                        source,
+                        b,
+                    )?
+                {
+                    return Err(fail(Code::TopologyPcurveInvalid, "native jet replay"));
+                }
+            }
             let subdivisions = match &pc.geometry {
+                PcurveGeometry::NativeJet { jet, .. } => {
+                    b.work((jet.knots.len() as u64).saturating_mul(256 * 42))?;
+                    32
+                }
                 PcurveGeometry::Line { .. } => 1,
                 PcurveGeometry::AnalyticProjection {
                     phase_guides,
@@ -2463,7 +2627,7 @@ fn validate_impl(
                         .map_err(|_| fail(Code::TopologyPcurveInvalid, "UV boundary sample"))?,
                 );
             }
-            let curve = &member(&curves, &edge.curve)?.geometry;
+            let curve = &curve_record.geometry;
             if edge.degenerate != matches!(curve, CurveGeometry::Point { .. })
                 || (edge.degenerate
                     && (edge.vertices[0] != edge.vertices[1] || edge.parameter_range != [0., 1.]))
@@ -2864,10 +3028,15 @@ pub fn validate_topology(
         elements: 0,
         bytes: 0,
     };
-    validate_impl(geometry, topology, &mut b).map_err(|e| TopologyValidationError {
-        code: e.code,
-        detail: e.detail,
-    })
+    validate_impl(geometry, topology, None, &mut b)
+        .and_then(|summary| {
+            native_support_binding::validate(geometry, topology, &mut b)?;
+            Ok(summary)
+        })
+        .map_err(|e| TopologyValidationError {
+            code: e.code,
+            detail: e.detail,
+        })
 }
 
 /// Validate retained boundary incidence without asserting analytic UV recovery.
@@ -2912,6 +3081,7 @@ pub fn validate_analytic_partial(
 }
 
 fn append(to: &mut TopologyModel, mut from: TopologyModel) {
+    to.native_boundary_uv.append(&mut from.native_boundary_uv);
     to.boundaries.append(&mut from.boundaries);
     to.analytic_partials.append(&mut from.analytic_partials);
     to.bodies.append(&mut from.bodies);
@@ -3048,15 +3218,17 @@ pub(crate) fn recover(
         }
     }
     if let Some(native) = &model.native_uv {
-        model.native_boundary_uv = native_uv::allocations::recover(
-            data,
-            geometry,
-            &model.boundaries,
-            &model.analytic_partials,
-            native,
-            &mut b,
-        )
-        .map_err(|e| Box::new(Diagnostic::new(e.code, Severity::Error, None)))?;
+        model.native_boundary_uv.extend(
+            native_uv::allocations::recover(
+                data,
+                geometry,
+                &model.boundaries,
+                &model.analytic_partials,
+                native,
+                &mut b,
+            )
+            .map_err(|e| Box::new(Diagnostic::new(e.code, Severity::Error, None)))?,
+        );
     }
     if model.bodies.is_empty() {
         model.unresolved.push(TopologyIssue {
@@ -3065,6 +3237,21 @@ pub(crate) fn recover(
             source: None,
             detail: "no admitted geometry population".into(),
         });
+    } else if geometry.populations.len()
+        < container
+            .directories
+            .iter()
+            .filter(|d| d.kind == crate::container::DirectoryKind::Nested)
+            .count()
+        || diagnostics
+            .iter()
+            .any(|d| d.code == Code::NestedStorageUnsupported)
+    {
+        // Keep any independently validated graph for inspection, but do
+        // not export a subset as the complete document.
+        for body in &mut model.bodies {
+            body.export_eligible = false;
+        }
     }
     let mut codes = Vec::new();
     for issue in &model.unresolved {

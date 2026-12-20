@@ -29,6 +29,9 @@ pub(super) fn inverse_metered(
 ) -> Result<[f64; 2]> {
     b.work(inverse_cost(surface))?;
     if let SurfaceGeometry::Nurbs { surface } = surface {
+        if let Some(uv) = pole(surface, p) {
+            return Ok(uv);
+        }
         if surface.has_separable_ruled_chart() {
             return surface.parameters_at_point(p, 1e-3).ok_or_else(|| {
                 fail(
@@ -50,6 +53,34 @@ pub(super) fn inverse_metered(
     }
     inverse(surface, p)
 }
+/// Identical bases and weights give the same convex combination at every
+/// parameter. Check the complete control row before using its coordinate.
+pub(super) fn same_row(a: &NurbsCurve, b: &NurbsCurve) -> bool {
+    a.degree == b.degree
+        && a.knots == b.knots
+        && a.weights == b.weights
+        && a.control_points.len() == b.control_points.len()
+        && a.control_points
+            .iter()
+            .zip(&b.control_points)
+            .all(|(p, q)| distance(*p, *q) <= 1e-9)
+}
+
+fn row_coordinate(surface: &NurbsSurface, curve: &NurbsCurve, t: f64) -> Option<[f64; 2]> {
+    let [lo, hi] = curve.range()?;
+    if !(lo..=hi).contains(&t) {
+        return None;
+    }
+    let mut rows = surface
+        .boundary_curves()?
+        .into_iter()
+        .filter(|(_, _, row)| same_row(curve, row));
+    let (axis, value, _) = rows.next()?;
+    let mut uv = [t; 2];
+    uv[axis] = value;
+    rows.next().is_none().then_some(uv)
+}
+
 fn boundary_curve(surface: &NurbsSurface, curve: &CurveGeometry) -> bool {
     let CurveGeometry::Nurbs { curve } = curve else {
         return false;
@@ -209,7 +240,7 @@ pub(super) fn prepare(
                 matches!(
                     (&curves[o.edge].geometry, surface),
                     (CurveGeometry::Line { .. }, SurfaceGeometry::Cone { .. })
-                )
+                ) || meridian(surface, &curves[o.edge].geometry).is_some()
             })
             && wire
                 .occurrences
@@ -325,12 +356,47 @@ pub(super) fn prepare(
     }
     Ok(())
 }
+// A rational two-quarter patch with a single, exactly collapsed V-min row.
+// There is no unique inverse at this point. The chart side is selected by
+// the incident meridian and only the V coordinate comes from the pole.
+fn pole(surface: &NurbsSurface, p: Vec3) -> Option<[f64; 2]> {
+    if surface.degrees != [2, 5]
+        || surface.control_counts[0] != 5
+        || surface.knots[0] != [0., 0., 0., 1., 1., 2., 2., 2.]
+    {
+        return None;
+    }
+    let tip = *surface.control_points.first()?;
+    let nv = surface.control_counts[1];
+    if distance(tip, p) > 1e-10
+        || !surface.is_valid()
+        || !(0..5).all(|i| surface.control_points[i * nv] == tip)
+    {
+        return None;
+    }
+    Some([0., surface.knots[1][5]])
+}
+
+pub(super) fn meridian(surface: &SurfaceGeometry, curve: &CurveGeometry) -> Option<f64> {
+    let (SurfaceGeometry::Nurbs { surface }, CurveGeometry::Nurbs { curve }) = (surface, curve)
+    else {
+        return None;
+    };
+    pole(surface, *curve.control_points.first()?)?;
+    let mut choices = [0., 2.]
+        .into_iter()
+        .filter(|&v| surface.isocurve(0, v).as_ref().ok() == Some(curve));
+    let value = choices.next()?;
+    choices.next().is_none().then_some(value)
+}
+
 pub(super) fn singular(surface: &SurfaceGeometry, p: Vec3) -> bool {
     match surface {
         SurfaceGeometry::Cone { frame, .. } | SurfaceGeometry::Sphere { frame, .. } => {
             let d = sub(p, frame.origin);
             dot(d, frame.x_axis).hypot(dot(d, frame.y_axis)) < 1e-10
         }
+        SurfaceGeometry::Nurbs { surface } => pole(surface, p).is_some(),
         _ => false,
     }
 }
@@ -365,6 +431,9 @@ pub(super) fn inverse(surface: &SurfaceGeometry, p: Vec3) -> Result<[f64; 2]> {
         return Ok(uv);
     }
     if let SurfaceGeometry::Nurbs { surface } = surface {
+        if let Some(uv) = pole(surface, p) {
+            return Ok(uv);
+        }
         let witness = if surface.has_separable_ruled_chart() {
             surface.parameters_at_point(p, 1e-3)
         } else {
@@ -499,8 +568,14 @@ pub(super) fn projected(
             }
         }
     }
+    let station = interval_parameter(range, q);
+    if let (SurfaceGeometry::Nurbs { surface }, CurveGeometry::Nurbs { curve }) = (surface, curve)
+        && let Some(uv) = row_coordinate(surface, curve, station)
+    {
+        return Ok(uv);
+    }
     let p = curve
-        .evaluate(interval_parameter(range, q))
+        .evaluate(station)
         .map_err(|_| fail(Code::TopologyPcurveInvalid, "projection edge evaluation"))?;
     let mut uv = if let SurfaceGeometry::Nurbs { surface: shape } = surface {
         if !shape.has_separable_ruled_chart() && boundary_curve(shape, curve) {
@@ -709,4 +784,120 @@ pub(super) fn resolve_circle(
         }
     }
     Ok(())
+}
+
+// A hole and its enclosing loop can start on different branches of atan2.
+// Move the *whole* loop by an integral turn only if exactly one copy fits
+// under the widest sub-turn span. Containment and crossing tests still run.
+pub(super) fn align_cylinder_loops(
+    wires: &mut [Wire],
+    surfaces: &[SurfaceRecord],
+    b: &mut Budget<'_>,
+) -> Result<()> {
+    let tau = std::f64::consts::TAU;
+    let mut groups = BTreeMap::<usize, Vec<(usize, [f64; 2])>>::new();
+    for (i, w) in wires.iter().enumerate() {
+        if !matches!(surfaces[w.face].geometry, SurfaceGeometry::Cylinder { .. }) {
+            continue;
+        }
+        b.work(2 * w.uv.len() as u64 + 1)?;
+        let span =
+            w.uv.iter()
+                .fold([f64::INFINITY, f64::NEG_INFINITY], |[l, h], uv| {
+                    [l.min(uv[0]), h.max(uv[0])]
+                });
+        groups.entry(w.face).or_default().push((i, span));
+    }
+    for group in groups.values().filter(|g| g.len() > 1) {
+        let Some(&(_, [lo, hi])) = group
+            .iter()
+            .max_by(|(_, a), (_, z)| (a[1] - a[0]).total_cmp(&(z[1] - z[0])))
+        else {
+            continue;
+        };
+        if !((0. ..tau).contains(&(hi - lo))) {
+            continue;
+        }
+        for &(i, [a, z]) in group {
+            let first = ((lo - a) / tau).ceil();
+            let last = ((hi - z) / tau).floor();
+            if first == last && first != 0. && first.is_finite() {
+                for uv in &mut wires[i].uv {
+                    uv[0] += first * tau
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tensor_coordinate_requires_a_unique_row_in_the_same_gauge() {
+        let mut s = NurbsSurface {
+            control_counts: [2, 2],
+            degrees: [1, 1],
+            knots: [vec![0., 0., 1., 1.], vec![2., 2., 4., 4.]],
+            weights: vec![1.; 4],
+            control_points: vec![[0., 0., 0.], [0., 1., 0.], [1., 0., 0.], [1., 1., 0.]],
+        };
+        let c = s.boundary_curves().unwrap().remove(0).2;
+        assert_eq!(row_coordinate(&s, &c, 3.), Some([0., 3.]));
+        assert_eq!(row_coordinate(&s, &c, 1.), None);
+        s.weights[1] = 2.;
+        assert_eq!(row_coordinate(&s, &c, 3.), None);
+        s.weights[1] = 1.;
+        s.control_points.copy_within(0..2, 2);
+        assert_eq!(row_coordinate(&s, &c, 3.), None);
+    }
+    #[test]
+    fn cylinder_requires_a_unique_enclosing_branch_and_work_budget() {
+        let tau = std::f64::consts::TAU;
+        let surfaces = [SurfaceRecord {
+            id: "s".into(),
+            population_id: 0,
+            record_ordinal: 0,
+            native_carrier_tag: 1,
+            geometry: SurfaceGeometry::Cylinder {
+                frame: Frame3::identity(),
+                radius: 1.,
+            },
+            source: StreamSpan {
+                stream_id: 0,
+                logical_offset: 0,
+                length: 1,
+                file_ranges: vec![],
+            },
+            evidence: vec![],
+            raw_parameters_hex: String::new(),
+            domains: None,
+            parameterization: String::new(),
+        }];
+        let wire = |u: f64, v: f64| Wire {
+            face: 0,
+            handles: vec![],
+            occurrences: vec![],
+            uv: vec![[u, 0.], [v, 1.]],
+            role: LoopRole::Outer,
+            area: 0.,
+        };
+        let mut wires = [wire(-1., 1.), wire(tau - 0.5, tau + 0.5), wire(2., 3.)];
+        let mut b = Budget {
+            limits: &ParseLimits::default(),
+            steps: 0,
+            elements: 0,
+            bytes: 0,
+        };
+        align_cylinder_loops(&mut wires, &surfaces, &mut b).unwrap();
+        assert_eq!(wires[1].uv, [[-0.5, 0.], [0.5, 1.]]);
+        assert_eq!(wires[2].uv, [[2., 0.], [3., 1.]]);
+        wires[0] = wire(0., tau);
+        wires[1] = wire(tau + 1., tau + 2.);
+        align_cylinder_loops(&mut wires, &surfaces, &mut b).unwrap();
+        assert_eq!(wires[1].uv[0][0], tau + 1.);
+        b.steps = b.limits.max_topology_steps;
+        assert!(align_cylinder_loops(&mut wires, &surfaces, &mut b).is_err());
+    }
 }

@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.Approx import Approx_IsoParametric
 from OCP.BRepBndLib import BRepBndLib
-from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeSolid, BRepBuilderAPI_MakeVertex
+from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy, BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeSolid, BRepBuilderAPI_MakeVertex
 from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.BRepGProp import BRepGProp
 from OCP.BRepLib import BRepLib
@@ -52,6 +52,7 @@ from OCP.GProp import GProp_GProps
 from OCP.gp import gp_Ax2, gp_Ax3, gp_Dir, gp_Dir2d, gp_Pnt, gp_Pnt2d
 from OCP.ShapeAnalysis import ShapeAnalysis_FreeBounds
 from OCP.ShapeFix import ShapeFix_Shape
+from OCP.Standard import Standard_OutOfRange
 from OCP.TColgp import TColgp_Array1OfPnt, TColgp_Array2OfPnt, TColgp_HArray1OfPnt, TColgp_HArray1OfPnt2d
 from OCP.TColStd import TColStd_Array1OfInteger, TColStd_Array1OfReal, TColStd_Array2OfReal, TColStd_HArray1OfReal
 from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_FORWARD, TopAbs_REVERSED, TopAbs_SHELL, TopAbs_SOLID, TopAbs_VERTEX
@@ -501,15 +502,26 @@ class BuildReport:
     solid_valid: bool | None = None
     repaired: bool = False
     repaired_solid_valid: bool | None = None
+    repair_error: str | None = None
     face_debug: list = field(default_factory=list)
 
 
-def build_shape(outcome, samples, precision=1.0e-3):
+def _repair_copy(shape, precision):
+    # Assigning another TopoDS_Shape still shares the underlying TShapes.
+    # ShapeFix can edit their tolerances, curves and wires in place.
+    copy = BRepBuilderAPI_Copy(shape, True, False).Shape()
+    fixer = ShapeFix_Shape(copy)
+    fixer.SetPrecision(precision)
+    fixer.Perform()
+    return fixer.Shape()
+
+
+def build_shape(outcome, samples, precision=1.0e-3, *, repair=True):
     """Build the first body of a complete decode outcome.
 
     Returns `(shape, repaired_shape_or_None, report)`. The first shape carries
-    the decoded data without kernel repairs. A repaired copy is produced only
-    when the transferred solid is invalid.
+    the decoded data without kernel repairs. If enabled, repair runs on a
+    separate copy only for open shells or invalid solids.
     """
     value = outcome["value"]
     geometry, topology = value["geometry"], value["topology"]
@@ -830,14 +842,35 @@ def build_shape(outcome, samples, precision=1.0e-3):
         explorer.Next()
     report.max_edge_tolerance = tolerance
     repaired = None
-    if not (closed and report.solid_valid):
-        fixer = ShapeFix_Shape(shape)
-        fixer.SetPrecision(precision)
-        fixer.Perform()
-        repaired = fixer.Shape()
-        report.repaired = True
-        report.repaired_solid_valid = BRepCheck_Analyzer(repaired).IsValid()
+    if repair and not (closed and report.solid_valid):
+        try:
+            candidate = _repair_copy(shape, precision)
+            report.repaired_solid_valid = BRepCheck_Analyzer(candidate).IsValid()
+        except Exception as error:  # OCCT raises several exception types
+            # A failed optional repair must not discard the as-built result.
+            report.repair_error = f"{type(error).__name__}: {error}"
+        else:
+            repaired = candidate
+            report.repaired = True
     return shape, repaired, report
+
+
+def _adaptive_properties(shape):
+    # Dense interpolated pcurves can exceed the adaptive integrator's array
+    # bounds even when the fixed-order integration below succeeds.
+    props = GProp_GProps()
+    try:
+        BRepGProp.VolumeProperties_s(shape, props, 1.0e-6)
+    except Standard_OutOfRange as error:
+        return {
+            "adaptive_volume": None,
+            "adaptive_principal_moments": None,
+            "adaptive_error": f"{type(error).__name__}: {error}",
+        }
+    return {
+        "adaptive_volume": props.Mass(),
+        "adaptive_principal_moments": sorted(props.PrincipalProperties().Moments()),
+    }
 
 
 def shape_metrics(shape):
@@ -849,8 +882,6 @@ def shape_metrics(shape):
     BRepGProp.VolumeProperties_s(shape, volume)
     area = GProp_GProps()
     BRepGProp.SurfaceProperties_s(shape, area)
-    adaptive_volume = GProp_GProps()
-    BRepGProp.VolumeProperties_s(shape, adaptive_volume, 1.0e-6)
     # The optimal box is evaluated on the geometry itself; the default box
     # encloses control polygons and can exceed a NURBS reference by tens of
     # millimetres.
@@ -880,8 +911,7 @@ def shape_metrics(shape):
         "bounding_box_extents_sorted": extents,
         "centroid_offset_from_box_centre": centroid_offset,
         "principal_moments": moments,
-        "adaptive_volume": adaptive_volume.Mass(),
-        "adaptive_principal_moments": sorted(adaptive_volume.PrincipalProperties().Moments()),
+        **_adaptive_properties(shape),
         "counts": counts,
         "valid": BRepCheck_Analyzer(shape).IsValid(),
     }
