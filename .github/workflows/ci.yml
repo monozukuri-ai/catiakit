@@ -29,6 +29,8 @@ jobs:
         run: python3 tools/check_public_tree.py
       - name: Test the corpus tooling
         run: python3 -m unittest discover -s tools/corpus -p 'test_*.py' -v
+      - name: Test the PyPI release checks
+        run: python3 -m unittest discover -s tools/release -p 'test_*.py' -bv
       - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings

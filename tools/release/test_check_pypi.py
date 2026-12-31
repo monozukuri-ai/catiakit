@@ -35,6 +35,11 @@ class RegistryChecks(unittest.TestCase):
         check_pypi.check(self.dist)
         self.assertEqual(sleep.call_count, 3)
 
+    def test_verification_waits_for_a_delayed_first_publication(self, fetch, sleep):
+        fetch.side_effect = [{}] * 12 + [self.files]
+        check_pypi.check(self.dist)
+        self.assertGreater(sum(call.args[0] for call in sleep.call_args_list), 60)
+
     def test_mismatches_and_unexpected_files_fail_immediately(self, fetch, sleep):
         for extra in ("other.whl", next(iter(self.files))):
             for preflight in (True, False):
@@ -47,4 +52,4 @@ class RegistryChecks(unittest.TestCase):
         fetch.return_value = self.partial
         with self.assertRaisesRegex(ValueError, "win_amd64"):
             check_pypi.check(self.dist)
-        self.assertEqual(sleep.call_count, 11)
+        self.assertEqual(sum(call.args[0] for call in sleep.call_args_list), 270)

@@ -25,14 +25,16 @@ def check(dist, *, allow_missing=False):
     (source,) = dist.glob("catiakit-*.tar.gz")
     version = source.name.removeprefix("catiakit-").removesuffix(".tar.gz")
     expected = {file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in dist.iterdir()}
-    # PyPI may briefly return an incomplete listing just after an upload.
-    attempts = 1 if allow_missing else 12
+    # PyPI's file listing can lag by over a minute after the first upload.
+    # Allow 4m30s of backoff plus request time within the 10-minute job.
+    attempts = 1 if allow_missing else 16
     for attempt in range(attempts):
         try:
             actual = fetch(version)
-        except (URLError, TimeoutError):
+        except (URLError, TimeoutError) as error:
             if attempt + 1 == attempts:
                 raise
+            reason = f"PyPI request failed ({error})"
         else:
             for name, digest in actual.items():
                 if expected.get(name) != digest:
@@ -43,7 +45,10 @@ def check(dist, *, allow_missing=False):
                 return
             if attempt + 1 == attempts:
                 raise ValueError(f"Files missing from PyPI: {sorted(missing)}")
-        time.sleep(5)
+            reason = f"PyPI lists {len(actual)} of {len(expected)} files for catiakit {version}"
+        delay = min(5 * (attempt + 1), 20)
+        print(f"{reason}. Retrying in {delay}s.", flush=True)
+        time.sleep(delay)
 
 
 if __name__ == "__main__":
