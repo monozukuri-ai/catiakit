@@ -28,11 +28,8 @@ manually to check the archives without publishing. Each runner builds from
 the same source distribution, tests the installed wheel and supplies its CLI
 for the standalone archive. The Linux x86-64 job also tests the `occt` extra.
 
-- Push `v<Cargo version>` for a GitHub Release and PyPI publication.
-- To publish Python packages for an existing GitHub Release, push
-  `pypi-v<Cargo version>` at the packaging commit. The workflow checks the
-  original release and requires unchanged Rust sources, manifests, lock file
-  and toolchain. It leaves that GitHub Release and its tag in place.
+Push a single `v<Cargo version>` tag to publish both the GitHub Release and
+the Python distributions on PyPI. Both jobs use the same tested build.
 
 PyPI Trusted Publishing uses project `catiakit`, repository
 `monozukuri-ai/catiakit`, workflow `release.yml` and environment `pypi`.

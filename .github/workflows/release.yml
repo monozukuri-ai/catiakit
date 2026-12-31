@@ -2,8 +2,8 @@ name: Release
 
 on:
   push:
-    # pypi-v* adds Python packages to a version that already has a GitHub Release.
-    tags: ['v*', 'pypi-v*']
+    # One version tag publishes both the GitHub archives and the PyPI packages.
+    tags: ['v*']
   # Manual runs build the same downloadable bundle without publishing it.
   workflow_dispatch:
 
@@ -31,29 +31,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
       - name: Check the release tag against the CLI version
         id: version
         shell: bash
         run: |
           version=$(cargo metadata --locked --no-deps --format-version 1 |
             jq -er '.packages[] | select(.name == "catiakit-cli") | .version')
-          if [[ "$GITHUB_REF_TYPE" == tag && "${GITHUB_REF_NAME#pypi-}" != "v$version" ]]; then
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::Expected tag v$version for this commit"
             exit 1
           fi
           commit=$(git rev-parse HEAD)
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
-      - name: Match a PyPI-only tag to an existing GitHub Release and its Rust sources
-        if: startsWith(github.ref, 'refs/tags/pypi-v')
-        shell: bash
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft | grep -Fx false
-          git diff --exit-code "refs/tags/v$VERSION" HEAD -- Cargo.toml Cargo.lock rust-toolchain.toml crates
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: python3 tools/license/check_license.py
@@ -232,7 +222,7 @@ jobs:
           overwrite: true
 
   publish:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
     needs: [check, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
