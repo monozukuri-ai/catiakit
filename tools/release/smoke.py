@@ -17,8 +17,9 @@ def main():
     args = parser.parse_args()
     fixture = Path(__file__).resolve().parents[2] / "tests/fixtures/topology/box.cfv2"
     cli = shutil.which("catiakit")
-    if not cli or not os.path.samefile(cli, catiakit._default_executable()):
-        raise RuntimeError("catiakit on PATH is not the installed executable")
+    installed = Path(catiakit._default_executable())
+    if not cli or not installed.is_file() or not installed.samefile(cli):
+        raise RuntimeError(f"CLI mismatch between PATH ({cli}) and {catiakit.__file__} ({installed})")
     if metadata.version("catiakit") != catiakit.__version__:
         raise RuntimeError("Python module and distribution versions disagree")
     if subprocess.check_output([cli, "--version"], text=True).strip() != f"catiakit {args.version}":

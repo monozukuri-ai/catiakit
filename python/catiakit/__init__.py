@@ -33,11 +33,12 @@ def _default_executable():
         # A source checkout can use a separately installed CLI.
         return "catiakit"
     # pip --target moves the scripts directory alongside the package without
-    # updating the relative paths in RECORD.
-    scripts = "Scripts" if os.name == "nt" else "bin"
-    relocated = dist.locate_file(f"{scripts}/{name}")
-    if relocated.is_file():
-        return str(relocated)
+    # updating RECORD. The home scheme uses bin even on Windows.
+    script_dirs = ("bin", "Scripts") if os.name == "nt" else ("bin",)
+    for scripts in script_dirs:
+        relocated = dist.locate_file(f"{scripts}/{name}")
+        if relocated.is_file():
+            return str(relocated)
     for entry in dist.files or ():
         if entry.name == name and entry.locate().is_file():
             return str(entry.locate())
