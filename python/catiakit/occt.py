@@ -1926,7 +1926,7 @@ def build_document(document, *, derivation=None):
     return results
 
 
-def build_file(path, *, executable="catiakit", route="auto", timeout=None):
+def build_file(path, *, executable=None, route="auto", timeout=None):
     """Build and check the bodies of the part at ``path``.
 
     Returns the results in the order of the transfer document, and the

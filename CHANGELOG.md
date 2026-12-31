@@ -1,13 +1,15 @@
 # Changelog
 
-All notable changes to catiakit are recorded here. The project is an
-unpublished alpha; the JSON report schema version changes whenever the report
-shape changes.
+All notable changes to catiakit are recorded here. The project is in alpha.
+The JSON report schema version changes whenever the report shape changes.
 
-## Unreleased
+## 0.1.0-alpha.1
 
 ### Added
 
+- PyPI package `catiakit` (`0.1.0a1`) with the command line bundled in
+  platform wheels. Python uses that executable by default and accepts an
+  explicit `executable` path for custom builds.
 - `decode_transfer` and the `catiakit transfer` command write bodies for a
   geometric kernel. A body takes its faces, loops, edge uses and vertices from
   the display boundary and its geometry either from the records that the face

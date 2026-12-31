@@ -1,6 +1,6 @@
 # Development
 
-The Cargo workspace contains `catiakit-core` and `catiakit-cli`. `rust-toolchain.toml` selects Rust 1.93.0 with rustfmt and Clippy. `Cargo.lock` fixes application and test dependencies. Package publication is disabled during initial development.
+The Cargo workspace contains `catiakit-core` and `catiakit-cli`. `rust-toolchain.toml` selects Rust 1.93.0 with rustfmt and Clippy. `Cargo.lock` fixes application and test dependencies. Publication to crates.io is disabled.
 
 Run from the repository root:
 
@@ -15,6 +15,31 @@ python3 tools/check_public_tree.py
 ```
 
 CI defines build and test jobs for Ubuntu 24.04, Windows Server 2025, and macOS 15. Formatting, Clippy, the license and public-tree checks, documentation checks, and the corpus tooling tests run on Linux. The matrix uses synthetic input and does not download the NIST corpus. A separate `corpus` job runs on pushes to `main`, on manual dispatch and weekly: it fetches the hash-pinned NIST archives, verifies them, and runs the container, metadata, document-property and topology checks, uploading the JSON reports as an artifact.
+
+## Releases
+
+Set the version in the root `Cargo.toml`, refresh the workspace lock file
+and update `__version__` in `python/catiakit/__init__.py`. Maturin derives the
+Python distribution version from the CLI crate. For example, Cargo
+`0.1.0-alpha.1` corresponds to Python `0.1.0a1`.
+
+Run [Release](https://github.com/monozukuri-ai/catiakit/actions/workflows/release.yml)
+manually to check the archives without publishing. Each runner builds from
+the same source distribution, tests the installed wheel and supplies its CLI
+for the standalone archive. The Linux x86-64 job also tests the `occt` extra.
+
+- Push `v<Cargo version>` for a GitHub Release and PyPI publication.
+- To publish Python packages for an existing GitHub Release, push
+  `pypi-v<Cargo version>` at the packaging commit. The workflow checks the
+  original release and requires unchanged Rust sources, manifests, lock file
+  and toolchain. It leaves that GitHub Release and its tag in place.
+
+PyPI Trusted Publishing uses project `catiakit`, repository
+`monozukuri-ai/catiakit`, workflow `release.yml` and environment `pypi`.
+For the first upload, configure a [pending publisher](https://pypi.org/manage/account/publishing/).
+After a partial upload, rerun the failed jobs of the original run to reuse
+the tested distributions. The workflow compares filenames and SHA256
+digests against PyPI before and after the upload.
 
 ## Inspection contract
 

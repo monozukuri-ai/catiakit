@@ -1,11 +1,11 @@
 [build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.17.3,<2"]
+build-backend = "maturin"
 
 [project]
 name = "catiakit"
-version = "0.1.0a1"
-description = "Open CASCADE solids from catiakit transfer bodies of CATIA V5 parts"
+dynamic = ["version"]
+description = "Inspect CATIA V5 files and build Open CASCADE solids from supported CATPart bodies"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "PolyForm-Noncommercial-1.0.0"
@@ -15,6 +15,7 @@ dependencies = []
 classifiers = [
   "Development Status :: 2 - Pre-Alpha",
   "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Rust",
 ]
 
 [project.urls]
@@ -27,6 +28,15 @@ Licensing = "https://github.com/monozukuri-ai/catiakit/blob/main/docs/license.md
 # The Open CASCADE bindings that catiakit.occt builds solids with.
 occt = ["cadquery-ocp-novtk>=7.9.3.1,<7.10"]
 
-[tool.setuptools]
-package-dir = { "" = "python" }
-packages = ["catiakit"]
+[tool.maturin]
+bindings = "bin"
+manifest-path = "crates/catiakit-cli/Cargo.toml"
+python-source = "python"
+module-name = "catiakit"
+locked = true
+include = [
+  { path = "rust-toolchain.toml", format = "sdist" },
+  { path = "tests/fixtures/**/*", format = "sdist" },
+  { path = "python/tests/*.py", format = "sdist" },
+  { path = "python/tests/documents/*.json", format = "sdist" },
+]

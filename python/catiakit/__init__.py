@@ -5,7 +5,9 @@ document of a part: the bodies a geometric kernel can build. ``catiakit.occt``
 builds Open CASCADE solids from that document and needs the ``occt`` extra.
 """
 import json
+import os
 import subprocess
+from importlib import metadata
 
 __version__ = "0.1.0a1"
 __all__ = ["TransferError", "read_transfer"]
@@ -22,11 +24,26 @@ class TransferError(RuntimeError):
         self.diagnostics = list(diagnostics)
 
 
-def read_transfer(path, *, executable="catiakit", route="auto", timeout=None):
+def _default_executable():
+    """Find the wheel's script even when its environment is not on PATH."""
+    name = "catiakit.exe" if os.name == "nt" else "catiakit"
+    try:
+        files = metadata.files("catiakit")
+    except metadata.PackageNotFoundError:
+        files = None
+    for entry in files or ():
+        if entry.name == name:
+            return str(entry.locate())
+    # A source checkout can use a separately installed CLI.
+    return "catiakit"
+
+
+def read_transfer(path, *, executable=None, route="auto", timeout=None):
     """Transfer document of the part at ``path``.
 
-    ``executable`` is the ``catiakit`` command line. ``route`` restricts the
-    source of the bodies: ``"references"`` to the records that the face and
+    ``executable`` overrides the command line installed with the package.
+    ``route`` restricts the source of the bodies:
+    ``"references"`` to the records that the face and
     loop records reference, ``"derivation"`` to completed strict derivations;
     ``"auto"`` takes referenced records where they cover the boundary.
 
@@ -36,6 +53,8 @@ def read_transfer(path, *, executable="catiakit", route="auto", timeout=None):
     """
     if route not in ROUTES:
         raise ValueError(f"route must be one of {ROUTES}")
+    if executable is None:
+        executable = _default_executable()
     try:
         done = subprocess.run(
             [executable, "transfer", str(path), "--json", "--route", route],
