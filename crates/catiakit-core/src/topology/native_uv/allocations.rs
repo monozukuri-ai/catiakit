@@ -3,10 +3,14 @@
 use super::*;
 #[path = "edge_trims.rs"]
 mod edge_trims;
+#[path = "programs.rs"]
+mod programs;
 pub use edge_trims::{
     NativeMapCoordinate, NativeMapCoordinateEncoding, NativePlaneSupport, NativeUvEdgeTrim,
     NativeUvEndpoint,
 };
+pub use programs::NativeProgram;
+pub(in crate::topology) use programs::{FacePrograms, recover as recover_programs};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

@@ -33,15 +33,27 @@ current scope.
   complete development models, checks them with the kernel and compares them
   with the published STEP exports. Six of the eleven as-built models meet
   the comparison tolerances. Repair results are measured separately.
+- Transfer bodies for a geometric kernel (`catiakit transfer`): the display
+  boundary joined to the supports and parametric curves that the face and
+  loop records reference, or a completed strict derivation. Each of the
+  sixteen development models produces a body.
+- A Python module, separate from the parser, that builds transfer bodies in
+  Open CASCADE without repair, measures edge and vertex tolerances and checks
+  every built face against the display triangles of the same file. The
+  sixteen development models and the five public propellers build as valid
+  solids; see [compatibility](compatibility.md#transfer-bodies).
 
 ## Next
 
-- Close the remaining freeform trimming cases and define the tolerance model
-  for shared edges, so that every development model produces a body or an
-  explicit reason.
-- Extend the external comparison to open shells and to the partial models
-  once they produce bodies, and settle how kernel-strict face flags on inner
-  loops are reported.
+- Close the remaining freeform trimming cases of the strict derivation. The
+  transfer keeps the distance between the two saved sides of an edge as a
+  measured tolerance; the strict derivation still withholds those bodies.
+- Read the support and loop record forms that the transfer does not cover
+  yet: further rolling-ball tails, alias records with a parameter map,
+  revolutions, several record runs in one document, and the body list. Find
+  what tells the two readings of an omitted line coordinate apart.
+- Compare transfer bodies with the STEP references point by point in place
+  of global measures, and extend the comparison to open shells.
 - Qualify the reserved evaluation models of the corpus after the development
   models are complete.
 - Check stored positions against native examples with asymmetric rotations,
@@ -55,6 +67,8 @@ current scope.
 - Cross-document assembly resolution, verified placement composition,
   drawing graphics, PMI and design history, each with its own corpus and
   completion criteria.
-- Python bindings and package publication after the Rust API stabilizes.
+- Python bindings that carry the parser, in place of the command line that
+  `catiakit.read_transfer` runs, and package publication after the Rust API
+  stabilizes.
 
 CATIA V4, native writing and 3DEXPERIENCE formats are out of scope.

@@ -108,6 +108,69 @@ control row, a paired jet on a cylinder, a single UV program, a closed
 shell with two revolved caps and four damaged inputs. Regenerate them with
 `python3 tools/corpus/create_fixed_fixtures.py`.
 
+## Building solids
+
+`catiakit transfer --json` writes the bodies of a part for a geometric
+kernel, and `python/catiakit/occt.py` builds them in Open CASCADE through the
+OCP bindings (`cadquery-ocp-novtk`). The
+[format notes](format-notes/topology.md#transfer) describe the two sources of
+a body and the records read for it.
+
+```sh
+python3 -m pip install -e ".[occt]"
+cargo build --release -p catiakit-cli
+python3 -m unittest discover -s python/tests -t python
+```
+
+`build_body` follows these rules.
+
+- A surface is an exact kernel primitive in the transferred chart. A
+  rolling-ball surface is interpolated through points of the surface, with
+  stations added until the interpolant stays within 10⁻⁶ mm at the points
+  checked. An offset surface is the kernel offset of its source, on the side
+  of the display points of the face.
+- A sphere takes a kernel axis chosen for its face. With both poles outside
+  the face, in one region of its complement, the boundary is used as it is.
+  With one pole inside, the loop that winds around the axis is closed over
+  the pole with a seam and a degenerated edge. The first kind is preferred
+  while its poles stay 0.1 rad from the boundary; otherwise the axis farther
+  from the boundary is taken.
+- An edge of a derived body is its exact 3D curve. An edge of a body from
+  referenced records is one stored locus lifted through its surface and
+  trimmed between the display vertices; a locus that leaves the display
+  polyline of the edge is not used, which also settles a use that carries
+  two loci. Lines and circles stay exact.
+- The parametric curve of an edge use is the stored locus the edge was lifted
+  from, or the projection of the 3D curve onto the surface of the face. Where
+  a loop passes through a singular point of its surface (an apex, a pole, the
+  end of a vanishing blend) a degenerated edge takes the parametric jump.
+- An edge tolerance is the largest distance measured between the 3D curve and
+  each surface along its parametric curve. A vertex tolerance covers the ends
+  of the curves and parametric curves that meet there, and the crossings of
+  adjacent uses close to it. No kernel repair runs.
+- Faces joined through shared edges make one shell. Closed shells become
+  solids: separate parts of a body give a compound of solids, and an inward
+  shell inside a solid is its cavity. A body stored facing inward is turned
+  as a whole.
+- `verify_display` accepts a face when its area is positive and its display
+  triangle vertices lie on it within 0.01 mm. A body is accepted when the
+  kernel finds it valid, every shell is closed and every face agrees.
+
+`build_file` reads the transfer of a file through the command line and
+returns a `BodyResult` for each body, with the shape, the build report, the
+display check and the verdict. A body from referenced records that is not
+accepted is built again from the completed derivation of the same
+population, and that result is kept when it is accepted. The report counts
+what was approximated or added: interpolated curves, approximated and offset
+surfaces, seams, degenerated edges, cavities and the largest edge and vertex
+tolerances.
+
+The tests under `python/tests` build the transfer documents of constructed
+fixtures stored under `python/tests/documents`. Write those documents again with
+`python3 tools/corpus/create_transfer_documents.py` after a change to the
+transfer; `cargo test -p catiakit-core --test transfer` fails while they are
+out of date.
+
 ## External validation
 
 `tools/occt/compare_step.py` rebuilds every complete development model in Open CASCADE through the `cadquery-ocp` Python bindings, checks the result with `BRepCheck`, and compares volume, surface area, centroid, bounding box and principal moments with every STEP candidate of the same case from the NIST archives. Analytic and NURBS carriers become exact kernel primitives with the decoded parameterization; rolling-ball surfaces and procedural curves are interpolated from the `sample_geometry` output and recorded as approximations. Comparisons and optional STEP exports use the original shape. ShapeFix receives a deep copy of the topology and geometry. The adapter keeps repair measurements and errors separate and leaves `solid_validated` false in parser reports. See the [adapter notes](../tools/occt/README.md) for the construction rules, the comparison tolerances and the status vocabulary, and [compatibility](compatibility.md) for the published result.

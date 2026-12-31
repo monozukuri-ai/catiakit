@@ -34,16 +34,17 @@ pub use native_uv::{
     NativeNurbsParameterObjects, NativePairedUvEdge, NativeParameterCircleFields,
     NativeParameterLine, NativeParameterLineFields, NativeParameterLineGeometry,
     NativeParameterMap, NativeParameterMapContext, NativeParameterMapFields, NativeParameterQuery,
-    NativeParameterRelation, NativePcurve, NativePlaneSupport, NativeRecordRun, NativeRevolution,
-    NativeRollingBallCarrier, NativeRollingBallTail, NativeRuledCarrier, NativeSphereMeridian,
-    NativeTargetParameterQuery, NativeUvEdgeTrim, NativeUvEndpoint, NativeUvModel,
-    NativeUvSupportChart, NativeUvUseOrientation, NativeUvValidationSummary,
+    NativeParameterRelation, NativePcurve, NativePlaneSupport, NativeProgram, NativeRecordRun,
+    NativeRevolution, NativeRollingBallCarrier, NativeRollingBallTail, NativeRuledCarrier,
+    NativeSphereMeridian, NativeTargetParameterQuery, NativeUvEdgeTrim, NativeUvEndpoint,
+    NativeUvModel, NativeUvSupportChart, NativeUvUseOrientation, NativeUvValidationSummary,
     validate_native_boundary_uv, validate_native_uv,
 };
 mod partial;
 mod singular;
 mod sparse_arcs;
 mod spherical_seams;
+pub mod transfer;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3096,12 +3097,14 @@ fn append(to: &mut TopologyModel, mut from: TopologyModel) {
     to.scopes.append(&mut from.scopes);
     to.unresolved.append(&mut from.unresolved);
 }
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn recover(
     data: &[u8],
     container: &ContainerInfo,
     geometry: &mut GeometryModel,
     limits: &ParseLimits,
     options: &TopologyOptions,
+    retain_boundaries: bool,
     model: &mut TopologyModel,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> std::result::Result<(), Box<Diagnostic>> {
@@ -3184,6 +3187,14 @@ pub(crate) fn recover(
                             "caller-supplied closure expectation; native intent remains undeclared"
                                 .into(),
                     });
+                }
+                // A transfer joins the display boundary of every population
+                // to its native records, also where the derivation completed.
+                if retain_boundaries
+                    && out.boundaries.iter().all(|x| x.population_id != pop.id)
+                    && let Some(boundary) = boundary_evidence.take()
+                {
+                    out.boundaries.push(boundary);
                 }
                 *geometry = staged;
                 append(model, out);

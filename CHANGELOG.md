@@ -8,6 +8,37 @@ shape changes.
 
 ### Added
 
+- `decode_transfer` and the `catiakit transfer` command write bodies for a
+  geometric kernel. A body takes its faces, loops, edge uses and vertices from
+  the display boundary and its geometry either from the records that the face
+  and loop records reference, or from a completed strict derivation. The
+  referenced parametric curves are written as untrimmed loci; the display
+  vertices and edge polylines say where each edge runs. Every body carries the
+  display triangle count, area and sample points of each face for checking a
+  built shape. `--route` restricts the output to one of the two sources.
+- Readers for the records a transfer needs outside the strict decoders: planes
+  with packed or origin-first headers, chart scales and limits; cylinders with
+  angular and axial factors; cones whose interval starts at the apex; tori
+  whose tube crosses the axis; cones and tori stored in a left-handed frame;
+  offset surfaces as a source and a distance; rolling-ball surfaces, also in
+  the fixed-width layout, and ruled surfaces as face supports; fixed-width
+  parametric lines. An omitted coordinate of a constant parametric line is
+  read as the lower bound of the parameter rectangle of its support. Where
+  that rectangle has zero strictly inside, the line at zero is written as a
+  second locus, because some records mean it; the display polyline of the
+  edge follows one of the two. See the
+  [format notes](docs/format-notes/topology.md#transfer).
+- `python/catiakit/occt.py` builds Open CASCADE solids from transfer bodies
+  through the OCP bindings (`cadquery-ocp-novtk`), without kernel repair:
+  exact surfaces and curves, offset surfaces, rolling-ball surfaces
+  interpolated to a measured error, parametric curves by projection, measured
+  edge and vertex tolerances, seams and degenerated edges at poles, apexes
+  and the ends of vanishing blends, separate solids for the separate parts of
+  a body, and a check of every built face against the display triangles of
+  the same file. `build_file` does this for the bodies of one file and builds
+  a body again from its derivation when the one from referenced records is
+  not accepted. `read_transfer` runs the command line from Python;
+  `pyproject.toml` declares the package with the `occt` extra.
 - Fixed-width quintic UV jets and tensor NURBS patches, vertex-first edge
   records, shared boundary rows and paired half-turn surfaces of revolution.
   The `sample_native_edges` example evaluates the 3D edge and each saved

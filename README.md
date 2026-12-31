@@ -30,6 +30,7 @@ cargo run -p catiakit-cli -- dump-stream path/to/model.CATPart --stream-id 0 -o 
 cargo run -p catiakit-cli -- extract-preview path/to/model.CATPart -o preview.jpg
 cargo run -p catiakit-cli -- decode path/to/model.CATPart --json -o geometry.json
 cargo run -p catiakit-cli -- decode path/to/model.CATPart --topology --require topology --json -o brep.json
+cargo run -p catiakit-cli -- transfer path/to/model.CATPart --json -o transfer.json
 ```
 
 Use `-` as the input path to read standard input. File extensions do not
@@ -85,6 +86,20 @@ certified as a solid. `--topology --expect-closure closed` adds a
 caller-supplied closure condition. Incomplete bodies have
 `export_eligible: false`, and partial populations retain their boundary
 evidence instead of a body.
+
+`transfer` writes each body in the form a geometric kernel needs: surfaces,
+vertices, edges, and faces with their loops and edge uses. A body takes its
+topology from the display boundary. Its geometry comes from the records that
+its face and loop records reference, or from a completed strict derivation
+where those do not cover the boundary; `--route references` and
+`--route derivation` restrict the output to one source. Parametric curves of
+referenced records are written as untrimmed loci, with the display vertices
+and edge polylines that say where each edge runs. Each body also carries the
+display triangle count, area and sample points of every face, so that a built
+shape can be checked against the same file. A body that cannot be written is
+listed under `skipped` with the reason for each route. The parser does not
+build or certify a solid; the [Python module](#python) does that with a
+kernel.
 
 Input is limited to 64 MiB by default. Input, directory, stream, metadata,
 preview, nesting, geometry, topology and scan limits are configurable; see a
@@ -160,6 +175,38 @@ shows how to compare its 3D curve with each face's saved UV curve.
 
 See [development](docs/development.md) for build checks, fixtures and the
 corpus checks, and the [changelog](CHANGELOG.md) for report schema changes.
+
+## Python
+
+`python/catiakit/occt.py` builds Open CASCADE solids from transfer bodies
+through the OCP bindings (`cadquery-ocp-novtk`). It is separate from the
+parser: the Rust crates have no kernel dependency.
+
+```sh
+python3 -m pip install -e ".[occt]"
+cargo build --release -p catiakit-cli
+```
+
+```python
+from catiakit import occt
+
+results, skipped = occt.build_file("model.CATPart", executable="target/release/catiakit")
+for index, result in enumerate(results):
+    if result.accepted:
+        occt.write_step(result.shape, f"body-{index}.step")
+```
+
+Surfaces and curves are exact kernel primitives where the kernel has one;
+rolling-ball surfaces are interpolated to a measured error and offset surfaces
+are kernel offsets. Parametric curves are the stored loci or projections of
+the 3D curve, edge and vertex tolerances are measured, and no kernel repair
+runs. Separate parts of a body become separate solids. A result is accepted
+when the kernel finds the shape valid, every shell is closed and every built
+face agrees with the display triangles of the same file; its report counts
+what was approximated. A body from referenced records that is not accepted is
+built again from its completed derivation. `catiakit.read_transfer` returns
+the transfer document itself. See
+[development](docs/development.md#building-solids).
 
 ## License
 

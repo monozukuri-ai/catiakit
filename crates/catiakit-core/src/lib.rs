@@ -23,6 +23,7 @@ pub use report::{
     Diagnostic, DiagnosticCode, DiagnosticDetails, FeatureCoverage, FeatureStatus, ParseOutcome,
     ParseReport, ParseStatus, REPORT_SCHEMA_VERSION, Severity, SourceLocation,
 };
+pub use topology::transfer::{self, TransferDocument, TransferOptions, TransferPreference};
 pub use topology::{ClosureExpectation, TopologyModel, TopologyOptions, validate_topology};
 
 use binary::ByteReader;
@@ -537,6 +538,15 @@ pub fn decode_brep_with_options(
     options: &ParseOptions,
     topology_options: &TopologyOptions,
 ) -> ParseOutcome<GeometryDocument> {
+    decode_brep_boundaries(data, options, topology_options, false)
+}
+
+fn decode_brep_boundaries(
+    data: &[u8],
+    options: &ParseOptions,
+    topology_options: &TopologyOptions,
+    retain_boundaries: bool,
+) -> ParseOutcome<GeometryDocument> {
     let mut outcome = decode_geometry(data, options);
     if outcome.report.status == ParseStatus::Rejected {
         return outcome;
@@ -554,6 +564,7 @@ pub fn decode_brep_with_options(
         &mut value.geometry,
         &options.limits,
         topology_options,
+        retain_boundaries,
         &mut topology,
         &mut outcome.report.diagnostics,
     );
@@ -584,6 +595,61 @@ pub fn decode_brep_with_options(
     });
     value.topology = Some(topology);
     outcome
+}
+
+/// Recover transfer bodies for a modeling kernel. A population joins its
+/// display boundary to the supports and parametric curves its native records
+/// reference; where that does not cover the boundary, its strictly derived
+/// body is used instead.
+#[must_use]
+pub fn decode_transfer(
+    data: &[u8],
+    options: &ParseOptions,
+    transfer_options: &TransferOptions,
+) -> ParseOutcome<TransferDocument> {
+    let outcome = decode_brep_boundaries(data, options, &TopologyOptions::default(), true);
+    let value = outcome.value.as_ref().and_then(|document| {
+        Some(topology::transfer::build(
+            data,
+            document.document.container.as_ref()?,
+            &document.geometry,
+            document.topology.as_ref()?,
+            &options.limits,
+            transfer_options,
+        ))
+    });
+    ParseOutcome {
+        value,
+        report: outcome.report,
+    }
+}
+
+pub fn decode_transfer_reader(
+    reader: impl Read,
+    options: &ParseOptions,
+    transfer_options: &TransferOptions,
+) -> ParseOutcome<TransferDocument> {
+    match load_input(reader, options) {
+        Ok(bytes) => decode_transfer(&bytes, options, transfer_options),
+        Err(report) => ParseOutcome {
+            value: None,
+            report,
+        },
+    }
+}
+
+pub fn decode_transfer_file(
+    path: impl AsRef<Path>,
+    options: &ParseOptions,
+    transfer_options: &TransferOptions,
+) -> ParseOutcome<TransferDocument> {
+    match File::open(path) {
+        Ok(file) => decode_transfer_reader(file, options, transfer_options),
+        Err(error) => ParseOutcome {
+            value: None,
+            report: io_failure(DiagnosticCode::OpenFailed, error.kind(), None).report,
+        },
+    }
 }
 
 pub fn decode_brep_reader(

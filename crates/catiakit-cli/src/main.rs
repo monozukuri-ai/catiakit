@@ -1,6 +1,8 @@
 use catiakit_core::{
-    ClosureExpectation, TopologyOptions, decode_brep_file, decode_brep_reader,
+    ClosureExpectation, TopologyOptions, TransferOptions, TransferPreference, decode_brep_file,
+    decode_brep_reader, decode_transfer_file, decode_transfer_reader,
     metadata::{MetadataInfo, StorageRole},
+    transfer::TransferRoute,
 };
 use catiakit_core::{
     Diagnostic, DiagnosticCode, DocumentInfo, FeatureStatus, ParseLimits, ParseOptions,
@@ -38,6 +40,8 @@ enum Command {
     ExtractPreview(PreviewArgs),
     /// Decode supported analytic carriers and retain unresolved geometry.
     Decode(DecodeArgs),
+    /// Write the bodies a modeling kernel can build, with sampled curves.
+    Transfer(TransferArgs),
 }
 
 #[derive(Args)]
@@ -102,6 +106,36 @@ struct DecodeArgs {
     /// Caller-supplied closure expectation, independent of native author intent.
     #[arg(long, value_parser=["unspecified", "closed", "open"], requires="topology")]
     expect_closure: Option<String>,
+}
+
+#[derive(Args)]
+struct TransferArgs {
+    #[command(flatten)]
+    source: SourceArgs,
+    #[arg(long)]
+    json: bool,
+    /// Write the full outcome to a new JSON file.
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// Route of the bodies: native references where they cover the boundary
+    /// and the strict derivation otherwise, or one of the two only.
+    #[arg(long, value_parser = ["auto", "references", "derivation"], default_value = "auto")]
+    route: String,
+    /// Samples along a curved parametric program.
+    #[arg(long, default_value_t = TransferOptions::default().samples_per_curve)]
+    samples_per_curve: u32,
+    /// Samples along a parametric line.
+    #[arg(long, default_value_t = TransferOptions::default().samples_per_line)]
+    samples_per_line: u32,
+    /// Samples along a 3D curve without an exact kernel counterpart.
+    #[arg(long, default_value_t = TransferOptions::default().samples_per_procedural_curve)]
+    samples_per_procedural_curve: u32,
+    /// Sample grid of a surface without an exact kernel counterpart.
+    #[arg(long, num_args = 2, default_values_t = TransferOptions::default().grid)]
+    grid: Vec<u32>,
+    /// Display triangle vertices retained per face.
+    #[arg(long, default_value_t = TransferOptions::default().display_points_per_face)]
+    display_points_per_face: u32,
 }
 
 #[derive(Args)]
@@ -616,6 +650,80 @@ fn decode(args: DecodeArgs, output: &mut impl Write) -> io::Result<ExitCode> {
     Ok(exit_code(&outcome.report))
 }
 
+fn transfer(args: TransferArgs, output: &mut impl Write) -> io::Result<ExitCode> {
+    let options = args.source.limits.options();
+    let transfer_options = TransferOptions {
+        route: match args.route.as_str() {
+            "references" => TransferPreference::NativeReferences,
+            "derivation" => TransferPreference::Derivation,
+            _ => TransferPreference::Auto,
+        },
+        samples_per_curve: args.samples_per_curve,
+        samples_per_line: args.samples_per_line,
+        samples_per_procedural_curve: args.samples_per_procedural_curve,
+        grid: [args.grid[0], args.grid[1]],
+        display_points_per_face: args.display_points_per_face,
+    };
+    let mut outcome = if args.source.input.as_os_str() == "-" {
+        decode_transfer_reader(io::stdin().lock(), &options, &transfer_options)
+    } else {
+        decode_transfer_file(&args.source.input, &options, &transfer_options)
+    };
+    if let Some(path) = args.output {
+        let saved = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .and_then(|mut file| {
+                serde_json::to_writer(&mut file, &outcome).map_err(io::Error::other)?;
+                writeln!(file)
+            });
+        if let Err(error) = saved {
+            outcome.report.status = ParseStatus::Rejected;
+            let mut d = Diagnostic::new(DiagnosticCode::OutputFailed, Severity::Error, None);
+            d.details.io_error_kind = Some(format!("{:?}", error.kind()));
+            outcome.report.diagnostics.push(d);
+        }
+    }
+    if args.json {
+        write_json(output, &outcome)?;
+    } else {
+        write_report(output, &outcome.report)?;
+        if let Some(value) = &outcome.value {
+            let references = value
+                .bodies
+                .iter()
+                .filter(|b| b.route == TransferRoute::NativeReferences)
+                .count();
+            writeln!(
+                output,
+                "transfer: bodies: {} (native references: {references}, derivation: {}); skipped populations: {}",
+                value.bodies.len(),
+                value.bodies.len() - references,
+                value.skipped.len()
+            )?;
+            for body in &value.bodies {
+                writeln!(
+                    output,
+                    "  {}: faces: {}; edges: {}; vertices: {}",
+                    body.id,
+                    body.faces.len(),
+                    body.edges.len(),
+                    body.vertices.len()
+                )?;
+            }
+            for skip in &value.skipped {
+                writeln!(
+                    output,
+                    "  population {}: native references: {}; derivation: {}",
+                    skip.population_id, skip.native_references, skip.derivation
+                )?;
+            }
+        }
+    }
+    Ok(exit_code(&outcome.report))
+}
+
 fn run() -> io::Result<ExitCode> {
     let mut output = io::stdout().lock();
     let exit = match Cli::parse().command {
@@ -623,6 +731,7 @@ fn run() -> io::Result<ExitCode> {
         Command::DumpStream(args) => dump(args, &mut output)?,
         Command::ExtractPreview(args) => preview(args, &mut output)?,
         Command::Decode(args) => decode(args, &mut output)?,
+        Command::Transfer(args) => transfer(args, &mut output)?,
     };
     output.flush()?;
     Ok(exit)

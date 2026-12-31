@@ -169,6 +169,43 @@ candidate for an external adapter. A supplied closure expectation can withhold
 export of an otherwise valid open shell. See
 [topology admission rules](format-notes/topology.md).
 
+## Transfer bodies
+
+`catiakit transfer` and the
+[Python builder](development.md#building-solids) were checked with OCP
+7.9.3.1 on the sixteen development files and the five public propellers. No
+kernel repair ran. The four reserved evaluation models were excluded.
+
+Each development file gives one body: fifteen from referenced records, and
+CTC02 from its completed derivation. All sixteen build every face, close and
+pass the kernel analyzer as solids. Every built face holds the retained
+display triangle vertices of the same file within 0.01 mm; the largest
+distance is 0.0059 mm. Each STEP file written from them reads back as one
+valid solid.
+
+Eleven bodies have vertex tolerances below 0.0007 mm. The five models whose
+strict derivation stays partial have larger ones: 0.0028 mm for STC10 and
+both FTC10 files, and 0.0065 mm for STC07 and FTC07. These are measured
+distances between an edge curve lifted from one face and the surface of the
+other face.
+
+Against the published STEP reference candidates, ten bodies agree with the
+nearest candidate in volume and area within a relative 1e-4. Six differ:
+STC07, STC10, CTC02, CTC05 and the release 31 files of FTC10 and FTC11. The
+candidates are not verified to be the same revision of each case, and
+differences alone do not identify their cause.
+
+The five propellers give one body each from their completed derivation. All
+five are accepted, with vertex tolerances up to 0.0002 mm.
+
+The display check covers up to 24 triangle vertices per face. It does not
+measure the surface between them. Rolling-ball surfaces are interpolated to
+within 10⁻⁶ mm of their definition at the points checked; other surfaces and
+all lines, circles and ellipses are exact kernel geometry. Other edge curves
+are interpolated, from a stored locus lifted through its surface or from the
+samples of a derived curve, and their measured distance from both faces is
+the edge tolerance.
+
 ## External validation
 
 The [OCCT adapter](development.md#external-validation) rebuilt eleven of the

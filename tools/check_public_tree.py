@@ -28,6 +28,8 @@ PUBLIC_ROOTS = {
     "crates",
     "docs",
     "fuzz",
+    "pyproject.toml",
+    "python",
     "rust-toolchain.toml",
     "tests",
     "tools",

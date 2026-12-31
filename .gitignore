@@ -4,6 +4,9 @@
 /.env.local
 __pycache__/
 *.pyc
+*.egg-info/
+/build/
+/dist/
 /target/
 /fuzz/target/
 /fuzz/corpus/

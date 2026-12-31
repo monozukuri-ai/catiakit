@@ -37,7 +37,12 @@ exception). It is a development tool and is not part of a distribution.
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) informed the
   OSMX frame and dictionary reader. The same project's
   [fixed-width record descriptions](https://github.com/cadmpeg/cadmpeg/blob/e57c11d6f655a60b37527f41ca452715e78e974c/docs/formats/catia.md#L793-L797)
-  informed the UV jet, line and NURBS readers. The
+  informed the UV jet, line and NURBS readers. Its
+  [format notes](https://github.com/cadmpeg/cadmpeg/blob/2b3082fc7eb0a77212758ff64a9121defe073ce5/docs/formats/catia.md)
+  and [record layout tables](https://github.com/cadmpeg/cadmpeg/blob/2b3082fc7eb0a77212758ff64a9121defe073ce5/docs/layouts/catia.md)
+  at commit `2b3082fc7eb0a77212758ff64a9121defe073ce5` informed the transfer
+  readers of construction records, offset surfaces and the fixed-width
+  rolling-ball tail. The
   [object notes](docs/format-notes/objects.md) and
   [topology notes](docs/format-notes/topology.md) describe the checks and
   interpretation used here.

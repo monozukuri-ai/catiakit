@@ -2,6 +2,8 @@
 
 catiakitが復元したB-repをOpen CASCADE Technology（OCCT）のPythonバインディングOCPで再構築し、kernelの妥当性検査と、NISTが公開するSTEP参照との比較を行う。開発用の検査ツールであり、パーサ本体にもRustコアの実行時依存にも含まれない。パーサの出力は変更せず、復元結果をパーサへ書き戻すこともしない。`solid_validated`はパーサ側で常にfalseのままである。
 
+`catiakit transfer` が書く本体を立体に組む層は、ここではなく `python/catiakit/occt.py` にある（[Building solids](../../docs/development.md#building-solids)）。この検証は `decode --topology` が復元した本体を対象にする。
+
 ## 必要な環境
 
 - Python 3.11以降と`cadquery-ocp`（OCCT 7.8系で確認）。`python3 -m pip install cadquery-ocp`

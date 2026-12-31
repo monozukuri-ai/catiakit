@@ -17,7 +17,7 @@ mod reference_contexts;
 pub use allocations::{
     NativeBoundSupport, NativeBoundUvGeometry, NativeBoundUvUse, NativeBoundaryUv,
     NativeBoundaryUvSummary, NativeEdgeGapSample, NativeMapCoordinate, NativeMapCoordinateEncoding,
-    NativePlaneSupport, NativeUvEdgeTrim, NativeUvEndpoint, NativeUvSupportChart,
+    NativePlaneSupport, NativeProgram, NativeUvEdgeTrim, NativeUvEndpoint, NativeUvSupportChart,
     NativeUvUseOrientation, validate_native_boundary_uv,
 };
 pub use parameter_circles::NativeParameterCircleFields;

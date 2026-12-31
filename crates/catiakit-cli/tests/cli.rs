@@ -571,3 +571,114 @@ fn geometry_limits_and_missing_files_have_stable_reports() {
     let value: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["report"]["diagnostics"][0]["code"], "io.open_failed");
 }
+
+fn transfer_stdin(bytes: &[u8], extra: &[&str]) -> Output {
+    let mut child = command()
+        .args(["transfer", "-"])
+        .args(extra)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn transfer_writes_bodies_of_either_route_and_restricts_them() {
+    let cylinder = include_bytes!("../../../tests/fixtures/topology/cylinder.cfv2");
+    let out = transfer_stdin(cylinder, &["--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["value"]["schema"], 1);
+    assert_eq!(value["value"]["skipped"].as_array().unwrap().len(), 0);
+    let body = &value["value"]["bodies"][0];
+    assert_eq!(body["route"], "derivation");
+    assert_eq!(body["faces"].as_array().unwrap().len(), 3);
+    assert_eq!(body["display"]["triangles"], 128);
+    assert!(body["faces"][0]["loops"][0]["coedges"][0]["program"].is_null());
+
+    let only = transfer_stdin(cylinder, &["--json", "--route", "references"]);
+    assert_eq!(only.status.code(), Some(0));
+    let value: Value = serde_json::from_slice(&only.stdout).unwrap();
+    assert_eq!(value["value"]["bodies"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        value["value"]["skipped"][0]["derivation"],
+        "the native-reference route was requested"
+    );
+
+    // Referenced records carry the locus of each use and the display polyline.
+    let pair = include_bytes!("../../../tests/fixtures/topology/fixed-pair.cfv2");
+    let value: Value = serde_json::from_slice(&transfer_stdin(pair, &["--json"]).stdout).unwrap();
+    let body = &value["value"]["bodies"][0];
+    assert_eq!(body["route"], "native_references");
+    assert!(body["faces"][0]["loops"][0]["coedges"][0]["program"].is_object());
+    assert!(body["edges"][0]["witness"].as_array().unwrap().len() >= 2);
+    assert!(body["edges"][0].get("curve").is_none());
+
+    let text = String::from_utf8(transfer_stdin(cylinder, &[]).stdout).unwrap();
+    assert!(text.contains(
+        "transfer: bodies: 1 (native references: 0, derivation: 1); skipped populations: 0"
+    ));
+    assert!(text.contains("faces: 3; edges: 3; vertices: 2"));
+}
+
+#[test]
+fn transfer_options_files_and_failures_follow_the_other_commands() {
+    let cylinder = include_bytes!("../../../tests/fixtures/topology/cylinder.cfv2");
+    let sandbox = Sandbox::new();
+    let path = sandbox.0.join("transfer.json");
+    let target = path.to_str().unwrap();
+    let first = transfer_stdin(
+        cylinder,
+        &["--json", "--samples-per-line", "3", "-o", target],
+    );
+    assert_eq!(first.status.code(), Some(0));
+    let printed: Value = serde_json::from_slice(&first.stdout).unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved, printed);
+    let lengths: Vec<usize> = printed["value"]["bodies"][0]["faces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|f| f["loops"].as_array().unwrap())
+        .flat_map(|l| l["coedges"].as_array().unwrap())
+        .map(|c| c["uv"].as_array().unwrap().len())
+        .collect();
+    assert!(lengths.contains(&3));
+
+    // An existing file is preserved and reported as an output failure.
+    let again = transfer_stdin(cylinder, &["--json", "-o", target]);
+    assert_eq!(again.status.code(), Some(2));
+    let value: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(value["report"]["status"], "rejected");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+        saved
+    );
+
+    let rejected = transfer_stdin(b"not a document", &["--json"]);
+    assert_eq!(rejected.status.code(), Some(1));
+    let value: Value = serde_json::from_slice(&rejected.stdout).unwrap();
+    assert!(value["value"].is_null());
+    assert_eq!(
+        value["report"]["diagnostics"][0]["code"],
+        "format.unsupported"
+    );
+
+    // A usage error ends before the input is read.
+    let usage = command()
+        .args(["transfer", "-", "--route", "fastest"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(usage.status.code(), Some(2));
+    let missing = command()
+        .args(["transfer", "--json"])
+        .arg(sandbox.0.join("missing.CATPart"))
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+}
