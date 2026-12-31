@@ -28,13 +28,19 @@ def _default_executable():
     """Find the wheel's script even when its environment is not on PATH."""
     name = "catiakit.exe" if os.name == "nt" else "catiakit"
     try:
-        files = metadata.files("catiakit")
+        dist = metadata.distribution("catiakit")
     except metadata.PackageNotFoundError:
-        files = None
-    for entry in files or ():
-        if entry.name == name:
+        # A source checkout can use a separately installed CLI.
+        return "catiakit"
+    # pip --target moves the scripts directory alongside the package without
+    # updating the relative paths in RECORD.
+    scripts = "Scripts" if os.name == "nt" else "bin"
+    relocated = dist.locate_file(f"{scripts}/{name}")
+    if relocated.is_file():
+        return str(relocated)
+    for entry in dist.files or ():
+        if entry.name == name and entry.locate().is_file():
             return str(entry.locate())
-    # A source checkout can use a separately installed CLI.
     return "catiakit"
 
 
@@ -42,10 +48,9 @@ def read_transfer(path, *, executable=None, route="auto", timeout=None):
     """Transfer document of the part at ``path``.
 
     ``executable`` overrides the command line installed with the package.
-    ``route`` restricts the source of the bodies:
-    ``"references"`` to the records that the face and
-    loop records reference, ``"derivation"`` to completed strict derivations;
-    ``"auto"`` takes referenced records where they cover the boundary.
+    ``route="references"`` takes the records that the face and loop records
+    reference. ``"derivation"`` takes completed strict derivations and
+    ``"auto"`` uses referenced records where they cover the boundary.
 
     The document lists ``bodies`` and, under ``skipped``, each population
     that has no body with the reason for each route. Raises
